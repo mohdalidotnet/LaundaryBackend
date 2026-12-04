@@ -1,0 +1,11 @@
+Django>=5.2,<6.1
+djangorestframework>=3.16
+drf-spectacular>=0.28
+django-cors-headers>=4.7
+psycopg[binary]>=3.2
+PyJWT>=2.10
+python-dotenv>=1.1
+reportlab>=4.2
+Pillow>=10.4
+arabic-reshaper>=3.0
+python-bidi>=0.6
