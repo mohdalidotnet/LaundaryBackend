@@ -18,6 +18,22 @@ os.environ.setdefault("MEDIA_ROOT", "/tmp/media")
 # Serverless functions should not hold database connections open.
 os.environ.setdefault("DB_CONN_MAX_AGE", "0")
 
-from config.wsgi import application  # noqa: E402
+try:
+    from config.wsgi import application  # noqa: E402
 
-app = application
+    app = application
+except Exception as exc:  # startup failed: say why instead of FUNCTION_INVOCATION_FAILED
+    import traceback
+
+    traceback.print_exc()  # full details in Vercel's Runtime Logs
+    _reason = f"{type(exc).__name__}: {str(exc)[:300]}"
+
+    def app(environ, start_response):
+        body = (
+            "Backend failed to start.\n"
+            f"{_reason}\n\n"
+            "Check the Environment Variables of the Vercel project, then redeploy.\n"
+        ).encode()
+        start_response("500 Internal Server Error",
+                       [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(body)))])
+        return [body]
