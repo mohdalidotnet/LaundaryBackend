@@ -18,22 +18,31 @@ os.environ.setdefault("MEDIA_ROOT", "/tmp/media")
 # Serverless functions should not hold database connections open.
 os.environ.setdefault("DB_CONN_MAX_AGE", "0")
 
-try:
-    from config.wsgi import application  # noqa: E402
+def _load_app():
+    """Return Django's WSGI app, or, if startup fails, an app that says why
+    (instead of Vercel's bare FUNCTION_INVOCATION_FAILED)."""
+    try:
+        from config.wsgi import application
 
-    app = application
-except Exception as exc:  # startup failed: say why instead of FUNCTION_INVOCATION_FAILED
-    import traceback
+        return application
+    except Exception as exc:
+        import traceback
 
-    traceback.print_exc()  # full details in Vercel's Runtime Logs
-    _reason = f"{type(exc).__name__}: {str(exc)[:300]}"
+        traceback.print_exc()  # full details in Vercel's Runtime Logs
+        reason = f"{type(exc).__name__}: {str(exc)[:300]}"
 
-    def app(environ, start_response):
-        body = (
-            "Backend failed to start.\n"
-            f"{_reason}\n\n"
-            "Check the Environment Variables of the Vercel project, then redeploy.\n"
-        ).encode()
-        start_response("500 Internal Server Error",
-                       [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(body)))])
-        return [body]
+        def failed(environ, start_response):
+            body = (
+                "Backend failed to start.\n"
+                f"{reason}\n\n"
+                "Check the Environment Variables of the Vercel project, then redeploy.\n"
+            ).encode()
+            start_response("500 Internal Server Error",
+                           [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(body)))])
+            return [body]
+
+        return failed
+
+
+# Vercel looks for this top-level name.
+app = _load_app()
