@@ -34,7 +34,14 @@ def env_list(name, default=""):
 
 SECRET_KEY = env("DJANGO_SECRET_KEY", "change-me-in-.env")
 DEBUG = env_bool("DJANGO_DEBUG", False)
-ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+def _host(value):
+    """Accept "https://api.example.com/" as well as "api.example.com"."""
+    return value.split("://", 1)[-1].split("/", 1)[0]
+
+
+ALLOWED_HOSTS = [_host(h) for h in env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")]
+# On Vercel, always accept the project's own domains (system environment variables).
+ALLOWED_HOSTS += [_host(env(v)) for v in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL") if env(v)]
 
 # django.contrib.auth / admin / sessions are intentionally NOT installed:
 # authentication runs on the existing admn_user_master + refresh_tokens tables,
