@@ -1,4 +1,8 @@
-"""GET /api/reports/catalog/ and GET /api/reports/<code>/pdf/ – guarded by the /reports screen right."""
+"""GET /api/reports/catalog/ and GET /api/reports/<code>/pdf/.
+
+Each PDF report is guarded by its own Analytics sub-screen /reports/<code> (see the
+add_report_screens command); until that screen exists the /reports right applies.
+"""
 import logging
 from datetime import date, timedelta
 
@@ -10,7 +14,8 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.administration.models import Institution, Tenant
+from apps.administration.models import Institution, Screen, Tenant
+from apps.common.permissions import user_has_right
 
 from .definitions import CHOICES, REPORTS, Params, dmy
 from .pdf import Party, ReportMeta, Styles, frame_width_mm, logo_path, render
@@ -82,21 +87,34 @@ def resolve_scope(request):
     return tenant, branch
 
 
+def report_screen_paths(codes):
+    """{code: ui_path guarding it}: the sub-screen /reports/<code> when registered, else /reports."""
+    registered = set(Screen.objects.filter(ui_path__in=[f"/reports/{c}" for c in codes]).values_list("ui_path", flat=True))
+    return {c: f"/reports/{c}" if f"/reports/{c}" in registered else "/reports" for c in codes}
+
+
 class ReportCatalogView(APIView):
     screen_path = "/reports"
 
     @extend_schema(responses=OpenApiTypes.OBJECT, tags=["reports"])
     def get(self, request):
+        paths = report_screen_paths(list(REPORTS))
+        allowed = [r for r in REPORTS.values() if user_has_right(request.user, paths[r.code], "view")]
         return Response({
             "reports": [{"code": r.code, "title": r.title, "description": r.description, "uses_dates": r.uses_dates,
-                         "status_options": r.status_options or [], "extra": r.extra or []} for r in REPORTS.values()],
+                         "status_options": r.status_options or [], "extra": r.extra or [],
+                         "lookups": [{"param": param, "lookup": lookup, "label": lbl, "required": req}
+                                     for param, lookup, lbl, req in r.lookups or []]} for r in allowed],
             "choices": CHOICES,
             "max_days": MAX_DAYS,
         })
 
 
 class ReportPdfView(APIView):
-    screen_path = "/reports"
+    @property
+    def screen_path(self):
+        code = self.kwargs.get("code")
+        return report_screen_paths([code])[code] if code in REPORTS else "/reports"
 
     @extend_schema(tags=["reports"], responses={(200, "application/pdf"): OpenApiResponse(OpenApiTypes.BINARY)},
                    parameters=[OpenApiParameter("date_from", OpenApiTypes.DATE), OpenApiParameter("date_to", OpenApiTypes.DATE),
@@ -129,9 +147,11 @@ class ReportPdfView(APIView):
             if v and v not in CHOICES[name]:
                 raise ValidationError({name: "Invalid value."})
             extra[name] = v
+        picks = {param: _int(request, param) for param, *_ in report.lookups or []}
         params = Params(tenant_id=tenant.tenant_id, inst_id=branch.inst_id if branch else None,
-                        date_from=date_from, date_to=date_to, status=status, supplier_id=_int(request, "supplier_id"),
-                        **extra)
+                        date_from=date_from, date_to=date_to, status=status, **picks, **extra)
+        if report.validate:
+            report.validate(params)
 
         now = timezone.localtime()
         meta = ReportMeta(

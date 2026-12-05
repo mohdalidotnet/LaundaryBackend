@@ -149,6 +149,19 @@ class ScreenViewSet(SuperAdminWriteMixin, ScopedModelViewSet):
     pagination_class = None
 
 
+def screen_parents(screens):
+    """{screen_id: parent screen_id or None}. A sub-item's ui_path extends its parent's, e.g. /reports/orders -> /reports."""
+    by_path = {sc.ui_path: sc.screen_id for sc in screens}
+    parents = {}
+    for sc in screens:
+        path, parent = sc.ui_path, None
+        while "/" in path.rstrip("/")[1:] and parent is None:
+            path = path.rstrip("/").rsplit("/", 1)[0]
+            parent = by_path.get(path)
+        parents[sc.screen_id] = parent
+    return parents
+
+
 class RoleRightsViewSet(ScopedModelViewSet):
     """admn_screen_role_rights. Non-super users may only edit roles ranked below their own."""
 
@@ -185,13 +198,30 @@ class RoleRightsViewSet(ScopedModelViewSet):
     @extend_schema(responses=s.RightsMatrixSerializer)
     @action(detail=False, methods=["get"], url_path=r"matrix/(?P<role_id>\d+)")
     def matrix(self, request, role_id=None):
-        """Every active screen with the role's rights (missing rows = no rights)."""
+        """Every active screen with the role's rights (missing rows = no rights).
+
+        Sub-items (e.g. Analytics -> /reports/<code>) carry parent_id and follow their parent's row.
+        """
         existing = {r.screen_id: r for r in ScreenRoleRight.objects.filter(role_id=role_id, active=True)}
+        screens = list(Screen.objects.filter(active=True).select_related("mod").order_by("mod_id", "screen_id"))
+        parents = screen_parents(screens)
+        children = {}
+        for sc in screens:
+            children.setdefault(parents[sc.screen_id], []).append(sc)
+        ordered = []
+
+        def walk(sc):
+            ordered.append(sc)
+            for child in children.get(sc.screen_id, []):
+                walk(child)
+        for sc in children.get(None, []):
+            walk(sc)
         rows = []
-        for screen in Screen.objects.filter(active=True).select_related("mod").order_by("mod_id", "screen_id"):
+        for screen in ordered:
             r = existing.get(screen.screen_id)
             rows.append({"screen_id": screen.screen_id, "screen_name": screen.screen_name, "ui_path": screen.ui_path,
                          "mod_id": screen.mod_id, "mod_name": screen.mod.mod_name,
+                         "parent_id": parents[screen.screen_id],
                          "can_view": bool(r and r.can_view), "can_add": bool(r and r.can_add),
                          "can_edit": bool(r and r.can_edit), "can_delete": bool(r and r.can_delete)})
         return Response({"role_id": int(role_id), "rights": rows})
@@ -206,13 +236,27 @@ class RoleRightsViewSet(ScopedModelViewSet):
         self._check_role(role)
         payload = s.RightsMatrixSerializer(data={**request.data, "role_id": role_id})
         payload.is_valid(raise_exception=True)
-        valid_screens = set(Screen.objects.values_list("screen_id", flat=True))
+        all_screens = list(Screen.objects.all())
+        valid_screens = {sc.screen_id for sc in all_screens}
+        parents = screen_parents(all_screens)
+        # a sub-item can only be viewed when its parent is viewable (sent in this save, else as stored)
+        sent_view = {row["screen_id"]: bool(row["can_view"]) for row in payload.validated_data["rights"]}
+        stored_view = dict(ScreenRoleRight.objects.filter(role_id=role.role_id, active=True)
+                           .values_list("screen_id", "can_view"))
+
+        def viewable(screen_id):
+            while screen_id is not None:
+                if not sent_view.get(screen_id, stored_view.get(screen_id, False)):
+                    return False
+                screen_id = parents.get(screen_id)
+            return True
+
         changed = 0
         for row in payload.validated_data["rights"]:
             if row["screen_id"] not in valid_screens:
                 continue
             flags = {k: row[k] for k in ("can_view", "can_add", "can_edit", "can_delete")}
-            if not flags["can_view"]:
+            if not viewable(row["screen_id"]):
                 flags = {k: False for k in flags}
             obj = ScreenRoleRight.objects.filter(role_id=role.role_id, screen_id=row["screen_id"]).first()
             if obj is None:

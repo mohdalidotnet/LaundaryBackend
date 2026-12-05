@@ -31,7 +31,26 @@ def get_role_rights(role_id):
     return rights
 
 
+SCREENS_KEY = "rbac:screen-paths"
+
+
+def registered_screen(path, fallback):
+    """`path` when that screen is registered in admn_screen_path_settings, else `fallback`.
+
+    Lets a new sub-screen (e.g. /accounts/expenses) take over from the screen that guarded the
+    data before (e.g. /accounts) only once its setup command has been run.
+    """
+    paths = cache.get(SCREENS_KEY)
+    if paths is None:
+        from apps.administration.models import Screen
+
+        paths = set(Screen.objects.values_list("ui_path", flat=True))
+        cache.set(SCREENS_KEY, paths, CACHE_TTL)
+    return path if path in paths else fallback
+
+
 def invalidate_role_rights(role_id=None):
+    cache.delete(SCREENS_KEY)
     if role_id is None:
         cache.clear()
     else:

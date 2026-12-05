@@ -102,6 +102,8 @@ class RightsMatrixRowSerializer(serializers.Serializer):
     can_add = serializers.BooleanField()
     can_edit = serializers.BooleanField()
     can_delete = serializers.BooleanField()
+    # sub-items (e.g. Analytics -> /reports/<code>) point at their parent screen
+    parent_id = serializers.IntegerField(read_only=True, allow_null=True)
 
 
 class RightsMatrixSerializer(serializers.Serializer):

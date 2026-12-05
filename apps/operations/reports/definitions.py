@@ -12,11 +12,15 @@ from typing import Callable
 
 from django.db.models import Count, Sum
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from apps.common.constants import BookingStatus, OrderStatus, PaymentStatus, TRAN_TYPES
 from apps.customers.models import Booking
 
-from ..models import Collection, DailyExpense, Order, Purchase
+from apps.administration.models import ExpenseHead, PaymentHead, ReceiptHead
+from apps.customers.models import Customer
+
+from ..models import Collection, DailyExpense, DailyPayment, DailyReceipt, Order, Purchase, Supplier, SupplierPayment
 from .pdf import Col, P, Spacer, Styles, amount, data_table, qty
 
 ZERO = Decimal("0")
@@ -47,6 +51,8 @@ class Params:
     tran_type: str | None = None
     payment_status: str | None = None
     supplier_id: int | None = None
+    customer_id: int | None = None
+    head_id: int | None = None
 
     def scope(self, qs, inst_field="inst_id"):
         qs = qs.filter(tenant_id=self.tenant_id)
@@ -63,6 +69,9 @@ class ReportDef:
     landscape: bool = True
     status_options: list[str] | None = None
     extra: list[str] | None = None          # extra parameter names (tran_type, payment_status)
+    # pick-lists the form shows: (parameter, lookup name, label, required)
+    lookups: list[tuple[str, str, str, bool]] | None = None
+    validate: Callable[[Params], None] | None = None
 
     def filters_text(self, p: Params) -> str:
         parts = []
@@ -72,6 +81,15 @@ class ReportDef:
             parts.append(f"Payment: {label(p.payment_status)}")
         if p.tran_type:
             parts.append(f"Mode: {label(p.tran_type)}")
+        kind = ENTRY_KINDS.get(self.code)
+        if kind and p.head_id:
+            head = kind.head_model.objects.filter(pk=p.head_id).first()
+            if head:
+                parts.append(f"Head: {getattr(head, kind.head_code)} – {getattr(head, kind.head_desc)}")
+        if self.code == "purchases" and p.supplier_id:
+            supplier = Supplier.objects.filter(pk=p.supplier_id, tenant_id=p.tenant_id).first()
+            if supplier:
+                parts.append(f"Supplier: {supplier.supplier_name}")
         return "   ·   ".join(parts)
 
 
@@ -225,33 +243,197 @@ def booking_report(p: Params, st: Styles, width: float) -> list:
 
 
 # --------------------------------------------------------------------------------------------- daily summary
+def _by_day(qs, date_field, value_field):
+    return {r[date_field]: r["v"] for r in qs.values(date_field).annotate(v=Sum(value_field))}
+
+
 def summary_report(p: Params, st: Styles, width: float) -> list:
     rng = (p.date_from, p.date_to)
-    coll = {r["business_date"]: r["v"] for r in p.scope(Collection.objects.filter(active=True, business_date__range=rng))
-            .values("business_date").annotate(v=Sum("collected_amount"))}
-    exp = {r["expense_date"]: r["v"] for r in p.scope(DailyExpense.objects.filter(active=True, expense_date__range=rng))
-           .values("expense_date").annotate(v=Sum("amount"))}
-    pur = {r["purchase_date"]: r["v"] for r in p.scope(Purchase.objects.filter(active=True, purchase_date__range=rng))
-           .values("purchase_date").annotate(v=Sum("total_amount"))}
+    coll = _by_day(p.scope(Collection.objects.filter(active=True, business_date__range=rng)), "business_date",
+                   "collected_amount")
+    rec = _by_day(p.scope(DailyReceipt.objects.filter(active=True, receipt_date__range=rng)), "receipt_date", "amount")
+    exp = _by_day(p.scope(DailyExpense.objects.filter(active=True, expense_date__range=rng)), "expense_date", "amount")
+    pay = _by_day(p.scope(DailyPayment.objects.filter(active=True, payment_date__range=rng)), "payment_date", "amount")
+    pur = _by_day(p.scope(Purchase.objects.filter(active=True, purchase_date__range=rng)), "purchase_date",
+                  "total_amount")
     days = (p.date_to - p.date_from).days + 1
     if days <= 92:  # short ranges: every day, so gaps are visible
         dates = [p.date_from + timedelta(d) for d in range(days)]
     else:
-        dates = sorted(set(coll) | set(exp) | set(pur))
-    if not (coll or exp or pur):
+        dates = sorted(set(coll) | set(rec) | set(exp) | set(pay) | set(pur))
+    if not (coll or rec or exp or pay or pur):
         return []
-    cols = [Col("Date", 30), Col("Day", 22), Col("Collections", 32, "r"), Col("Expenses", 32, "r"),
-            Col("Purchases", 32, "r"), Col("Net", 32, "r")]
-    rows, tot = [], [ZERO, ZERO, ZERO]
+    cols = [Col("Date", 22), Col("Day", 20), Col("Collections", 26, "r"), Col("Receipts", 24, "r"),
+            Col("Expenses", 24, "r"), Col("Payments", 24, "r"), Col("Purchases", 24, "r"), Col("Net", 26, "r")]
+    rows, tot = [], [ZERO] * 5
     for d in dates:
-        c, e, pu = coll.get(d) or ZERO, exp.get(d) or ZERO, pur.get(d) or ZERO
-        rows.append([dmy(d), d.strftime("%A"), amount(c), amount(e), amount(pu), amount(c - e - pu)])
-        tot = [tot[0] + c, tot[1] + e, tot[2] + pu]
-    total = ["Total", "", amount(tot[0]), amount(tot[1]), amount(tot[2]), amount(tot[0] - tot[1] - tot[2])]
-    note = "Net = Collections − Expenses − Purchases. Voided receipts and cancelled entries are excluded."
+        v = [coll.get(d) or ZERO, rec.get(d) or ZERO, exp.get(d) or ZERO, pay.get(d) or ZERO, pur.get(d) or ZERO]
+        rows.append([dmy(d), d.strftime("%A")] + [amount(x) for x in v] + [amount(v[0] + v[1] - v[2] - v[3] - v[4])])
+        tot = [a + b for a, b in zip(tot, v)]
+    total = ["Total", ""] + [amount(x) for x in tot] + [amount(tot[0] + tot[1] - tot[2] - tot[3] - tot[4])]
+    note = ("Net = Collections + Receipts − Expenses − Payments − Purchases. "
+            "Voided receipts and cancelled entries are excluded.")
     if days > 92:
         note += " Only days with activity are listed."
-    return [data_table(st, cols, rows, total, width), Spacer(1, 4), P(note, st.note)]
+    out = [data_table(st, cols, rows, total, width), Spacer(1, 4), P(note, st.note)]
+    if p.date_from == p.date_to:  # a single day: list the entries behind the totals
+        for kind in ("receipts", "expenses", "payments"):
+            part = ENTRY_KINDS[kind].build(p, st, width, compact=True)
+            if part:
+                out += [P(ENTRY_KINDS[kind].title, st.section)] + part
+    return out
+
+
+# --------------------------------------------------------------------------------------------- expense / payment / receipt entries
+@dataclass
+class EntryKind:
+    title: str
+    word: str
+    model: type
+    date_field: str
+    head_model: type
+    head_field: str
+    head_code: str
+    head_desc: str
+    narration: str
+    voucher_field: str     # "Voucher no" column
+    receipt_field: str     # "Receipt no" column
+
+    def head_label(self, e) -> str:
+        h = getattr(e, self.head_field[:-3])
+        return f"{getattr(h, self.head_code)} – {getattr(h, self.head_desc)}" if h else "-"
+
+    def build(self, p: Params, st: Styles, width: float, compact: bool = False) -> list:
+        """Entries listed by date; for a period also day-wise and head-wise totals."""
+        qs = p.scope(self.model.objects.filter(active=True, **{f"{self.date_field}__range": (p.date_from, p.date_to)}))
+        if p.head_id:
+            qs = qs.filter(**{self.head_field: p.head_id})
+        if p.tran_type:
+            qs = qs.filter(tran_type=p.tran_type)
+        qs = qs.select_related(self.head_field[:-3], "inst").order_by(self.date_field, "pk")
+        all_branches = p.inst_id is None
+        cols = [Col("Date", 22), Col("Voucher no", 24), Col("Receipt no", 24), Col("Head", 42),
+                Col("Narration", 48), Col("Mode", 15), Col("Reference", 22)]
+        if all_branches:
+            cols.append(Col("Branch", 22))
+        cols.append(Col("Amount", 22, "r"))
+        rows, total, by_day, by_head = [], ZERO, OrderedDict(), OrderedDict()
+        for e in qs:
+            d = getattr(e, self.date_field)
+            row = [dmy(d), getattr(e, self.voucher_field) or "-", getattr(e, self.receipt_field) or "-",
+                   self.head_label(e), getattr(e, self.narration) or "-", label(e.tran_type), e.tran_reference or "-"]
+            if all_branches:
+                row.append(e.inst.inst_name if e.inst_id else "-")
+            row.append(amount(e.amount))
+            rows.append(row)
+            total += e.amount
+            n, a = by_day.get(d, (0, ZERO))
+            by_day[d] = (n + 1, a + e.amount)
+            h = self.head_label(e)
+            n, a = by_head.get(h, (0, ZERO))
+            by_head[h] = (n + 1, a + e.amount)
+        if not rows:
+            return []
+        if compact:  # inside the single-day summary: every row has the same date
+            cols, rows = cols[1:], [r[1:] for r in rows]
+        out = [data_table(st, cols, rows, [f"Total ({plural(len(rows), self.word)})"] + [""] * (len(cols) - 2)
+                          + [amount(total)], width)]
+        if compact:
+            return out
+        if len(by_day) > 1:
+            out += [P("Day-wise totals", st.section),
+                    data_table(st, [Col("Date", 30), Col("Day", 26), Col("Entries", 20, "r"), Col("Amount", 30, "r")],
+                               [[dmy(d), d.strftime("%A"), str(n), amount(a)] for d, (n, a) in by_day.items()],
+                               ["Total", "", str(len(rows)), amount(total)], min(width, 130))]
+        out += [P("Head-wise totals", st.section),
+                data_table(st, [Col("Head", 60), Col("Entries", 20, "r"), Col("Amount", 30, "r")],
+                           [[h, str(n), amount(a)] for h, (n, a) in sorted(by_head.items(), key=lambda x: -x[1][1])],
+                           ["Total", str(len(rows)), amount(total)], min(width, 130)),
+                Spacer(1, 4), P("Cancelled entries are excluded.", st.note)]
+        return out
+
+
+ENTRY_KINDS = {
+    "expenses": EntryKind("Expense entries", "expense", DailyExpense, "expense_date", ExpenseHead, "expense_head_id",
+                          "expense_code", "expense_desc", "expense_narration", "voucher_no", "receipt_no"),
+    "payments": EntryKind("Payment entries", "payment", DailyPayment, "payment_date", PaymentHead, "payment_head_id",
+                          "payment_code", "payment_desc", "payment_narration", "voucher_no", "receipt_no"),
+    "receipts": EntryKind("Receipt entries", "receipt", DailyReceipt, "receipt_date", ReceiptHead, "receipt_head_id",
+                          "receipt_code", "receipt_desc", "receipt_narration", "voucher_no", "receipt_no"),
+}
+
+
+# --------------------------------------------------------------------------------------------- ledgers
+def _ledger(st: Styles, width: float, opening: Decimal, entries: list, debit_label: str, credit_label: str,
+            balance_note: str) -> list:
+    """entries: (date, sort key, type, number, details, debit, credit). Balance = opening + debit − credit."""
+    entries.sort(key=lambda e: (e[0], e[1]))
+    cols = [Col("Date", 18), Col("Type", 22), Col("No", 26), Col("Details", 70), Col(debit_label, 24, "r"),
+            Col(credit_label, 24, "r"), Col("Balance", 26, "r")]
+    rows = [["", "Opening balance", "", "", "", "", amount(opening)]]
+    bal, dr, cr = opening, ZERO, ZERO
+    for d, _, kind, no, details, debit, credit in entries:
+        bal += debit - credit
+        dr, cr = dr + debit, cr + credit
+        rows.append([dmy(d), kind, no or "-", details or "-", amount(debit) if debit else "",
+                     amount(credit) if credit else "", amount(bal)])
+    total = [f"Closing balance ({len(entries)} {'entry' if len(entries) == 1 else 'entries'})", "", "", "",
+             amount(dr), amount(cr), amount(bal)]
+    return [data_table(st, cols, rows, total, width), Spacer(1, 4), P(balance_note, st.note)]
+
+
+def _require(field, message):
+    def check(p: Params):
+        if not getattr(p, field):
+            raise ValidationError({field: message})
+    return check
+
+
+def supplier_ledger(p: Params, st: Styles, width: float) -> list:
+    supplier = Supplier.objects.filter(pk=p.supplier_id, tenant_id=p.tenant_id).first()
+    if supplier is None:
+        return []
+    purchases = p.scope(Purchase.objects.filter(active=True, supplier_id=supplier.supplier_id))
+    payments = p.scope(SupplierPayment.objects.filter(active=True, supplier_id=supplier.supplier_id))
+    opening = (purchases.filter(purchase_date__lt=p.date_from).aggregate(v=Sum("total_amount"))["v"] or ZERO) - \
+        (payments.filter(payment_date__lt=p.date_from).aggregate(v=Sum("amount"))["v"] or ZERO)
+    entries = []
+    for pu in purchases.filter(purchase_date__range=(p.date_from, p.date_to)):
+        entries.append((pu.purchase_date, (0, pu.purchase_id), "Purchase", f"#{pu.purchase_id}",
+                        f"Supplier inv. {pu.supplier_reference_no}" if pu.supplier_reference_no else "",
+                        pu.total_amount, ZERO))
+    for pay in payments.filter(payment_date__range=(p.date_from, p.date_to)):
+        details = " · ".join(x for x in [label(pay.tran_type), pay.tran_reference,
+                                         f"against #{pay.purchase_id}" if pay.purchase_id else "on account"] if x)
+        entries.append((pay.payment_date, (1, pay.payment_id), "Payment", pay.voucher_no, details, ZERO, pay.amount))
+    head = P(f"{supplier.supplier_name}" + (f" · {supplier.mobile}" if supplier.mobile else "")
+             + (f" · Tax No: {supplier.tax_no}" if supplier.tax_no else ""), st.section)
+    return [head] + _ledger(st, width, opening, entries, "Purchases", "Payments",
+                            "Balance = amount owed to the supplier (purchases − payments). Cancelled purchases "
+                            "and payments are excluded.")
+
+
+def customer_ledger(p: Params, st: Styles, width: float) -> list:
+    customer = Customer.objects.filter(pk=p.customer_id, tenant_id=p.tenant_id).first()
+    if customer is None:
+        return []
+    orders = p.scope(Order.objects.filter(customer_id=customer.customer_id).exclude(status=OrderStatus.CANCELLED))
+    colls = p.scope(Collection.objects.filter(active=True, customer_id=customer.customer_id))
+    opening = (orders.filter(order_date__lt=p.date_from).aggregate(v=Sum("total_due"))["v"] or ZERO) - \
+        (colls.filter(business_date__lt=p.date_from).aggregate(v=Sum("collected_amount"))["v"] or ZERO)
+    entries = []
+    for o in orders.filter(order_date__range=(p.date_from, p.date_to)):
+        entries.append((o.order_date, (0, o.order_id), "Order", o.order_no,
+                        f"{plural(o.total_item, 'item')} · {label(o.status)}", o.total_due, ZERO))
+    for c in colls.filter(business_date__range=(p.date_from, p.date_to)).select_related("order"):
+        details = " · ".join(x for x in [label(c.tran_type), c.tran_ref,
+                                         f"order {c.order.order_no}" if c.order_id else ""] if x)
+        entries.append((c.business_date, (1, c.collection_id), "Collection", c.receipt_no, details, ZERO,
+                        c.collected_amount))
+    head = P(f"{customer.customer_name}" + (f" · {customer.mobile}" if customer.mobile else ""), st.section)
+    return [head] + _ledger(st, width, opening, entries, "Billed", "Collected",
+                            "Balance = amount due from the customer (orders − collections). Cancelled orders "
+                            "and voided receipts are excluded.")
 
 
 # --------------------------------------------------------------------------------------------- current order status
@@ -305,18 +487,33 @@ def status_report(p: Params, st: Styles, width: float) -> list:
 OPEN_STATUSES = [s for s in OrderStatus.ALL if s not in OrderStatus.CLOSED]
 
 REPORTS: dict[str, ReportDef] = OrderedDict((r.code, r) for r in [
-    ReportDef("summary", "Daily Summary Report", "Collections, expenses and purchases day by day, with the net.",
+    ReportDef("summary", "Daily Summary Report", "Collections, receipts, expenses, payments and purchases day by day, with the net; a single day also lists the entries.",
               summary_report, landscape=False),
     ReportDef("collections", "Collection Report", "Payments received against orders, by receipt and payment mode.",
               collection_report, extra=["tran_type"]),
     ReportDef("purchases", "Purchase Report", "Material purchases with supplier, items, paid and balance.",
-              purchase_report),
+              purchase_report, lookups=[("supplier_id", "suppliers", "Supplier", False)]),
     ReportDef("orders", "Order Report", "Orders booked in the period with totals, payments and status.",
               order_report, status_options=OrderStatus.ALL, extra=["payment_status"]),
     ReportDef("bookings", "Pickup Booking Report", "Pickup bookings with address, driver and status.",
               booking_report, status_options=BookingStatus.ALL),
     ReportDef("order-status", "Current Order Status Report", "Every open order grouped by its current status, with age and overdue flags.",
               status_report, uses_dates=False, status_options=OPEN_STATUSES),
+    ReportDef("expenses", "Expense Report", "Expense entries with voucher and receipt numbers; day-wise and head-wise totals.",
+              ENTRY_KINDS["expenses"].build, extra=["tran_type"],
+              lookups=[("head_id", "expense-heads", "Expense head", False)]),
+    ReportDef("payments", "Payment Report", "Payment entries with voucher and receipt numbers; day-wise and head-wise totals.",
+              ENTRY_KINDS["payments"].build, extra=["tran_type"],
+              lookups=[("head_id", "payment-heads", "Payment head", False)]),
+    ReportDef("receipts", "Receipt Report", "Receipt entries with voucher and receipt numbers; day-wise and head-wise totals.",
+              ENTRY_KINDS["receipts"].build, extra=["tran_type"],
+              lookups=[("head_id", "receipt-heads", "Receipt head", False)]),
+    ReportDef("supplier-ledger", "Supplier Ledger", "Purchases and payments of one supplier with opening and running balance.",
+              supplier_ledger, lookups=[("supplier_id", "suppliers", "Supplier", True)],
+              validate=_require("supplier_id", "Choose a supplier.")),
+    ReportDef("customer-ledger", "Customer Ledger", "Orders and collections of one customer with opening and running balance.",
+              customer_ledger, lookups=[("customer_id", "customers", "Customer", True)],
+              validate=_require("customer_id", "Choose a customer.")),
 ])
 
 CHOICES = {

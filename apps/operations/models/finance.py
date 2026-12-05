@@ -13,6 +13,7 @@ class DailyExpense(models.Model):
     tran_type = models.TextField()
     tran_reference = models.TextField(blank=True, null=True)
     voucher_no = models.TextField()
+    receipt_no = models.TextField(blank=True, null=True)   # supplier bill / receipt number, typed by the user
     expense_date = models.DateField()
     business_date = models.DateField()
     active = models.BooleanField(default=True)
@@ -36,6 +37,7 @@ class DailyPayment(models.Model):
     tran_type = models.TextField()
     tran_reference = models.TextField(blank=True, null=True)
     voucher_no = models.TextField()
+    receipt_no = models.TextField(blank=True, null=True)   # payee's bill / receipt number, typed by the user
     payment_date = models.DateField()
     business_date = models.DateField()
     active = models.BooleanField(default=True)
@@ -59,6 +61,7 @@ class DailyReceipt(models.Model):
     tran_type = models.TextField()
     tran_reference = models.TextField(blank=True, null=True)
     receipt_no = models.TextField()
+    voucher_no = models.TextField(blank=True, null=True)   # payer's voucher / reference number, typed by the user
     receipt_date = models.DateField()
     business_date = models.DateField()
     active = models.BooleanField(default=True)
