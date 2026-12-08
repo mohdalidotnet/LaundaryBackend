@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from apps.common.constants import BookingStatus
+from apps.common.constants import BookingStatus, CustomerNature
 from apps.common.serializers import ColumnNameModelSerializer
 
 from .models import Booking, BookingStatusHistory, Customer
@@ -21,6 +21,12 @@ class CustomerSerializer(ColumnNameModelSerializer):
             raise serializers.ValidationError("Enter a valid mobile number (7-15 digits).")
         return value
 
+    def validate_customer_nature(self, value):
+        value = (value or CustomerNature.NORMAL).strip().upper().replace("-", "_").replace(" ", "_")
+        if value not in CustomerNature.ALL:
+            raise serializers.ValidationError("Must be Normal or House driver.")
+        return value
+
     def validate_customer_name(self, value):
         if len(value.strip()) < 2:
             raise serializers.ValidationError("Name is too short.")
@@ -36,6 +42,9 @@ class BookingHistorySerializer(serializers.ModelSerializer):
 class BookingSerializer(ColumnNameModelSerializer):
     customer_name = serializers.CharField(source="customer.customer_name", read_only=True)
     customer_mobile = serializers.CharField(source="customer.mobile", read_only=True)
+    # the customer's map pin, for the driver's "Map" button
+    customer_latitude = serializers.DecimalField(source="customer.latitude", max_digits=10, decimal_places=7, read_only=True, default=None)
+    customer_longitude = serializers.DecimalField(source="customer.longitude", max_digits=10, decimal_places=7, read_only=True, default=None)
     inst_name = serializers.CharField(source="inst.inst_name", read_only=True, default=None)
     driver_name = serializers.CharField(source="assigned_driver.driver_name", read_only=True, default=None)
     vehicle_no = serializers.CharField(source="assigned_vehicle.vehicle_no", read_only=True, default=None)
@@ -55,6 +64,20 @@ class BookingSerializer(ColumnNameModelSerializer):
 
     def get_pickup_notes(self, obj):
         return self._pickup(obj)[1]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        parts = ("building_no", "street", "zone")
+        if any(p in attrs for p in parts):
+            get = lambda p: (attrs[p] if p in attrs else getattr(self.instance, p, None)) or ""  # noqa: E731
+            for p in parts:
+                if p in attrs:
+                    attrs[p] = str(attrs[p]).strip() or None
+            text = ", ".join(f"{label} {get(p).strip()}" for p, label in
+                             (("building_no", "Building"), ("street", "Street"), ("zone", "Zone")) if get(p).strip())
+            if text:
+                attrs["pickup_address"] = text
+        return attrs
 
     class Meta:
         model = Booking

@@ -2,7 +2,7 @@
 
 One continuous page, 80 mm wide and exactly as tall as the content, black only.
 Header (always printed): logo, tenant, branch, address / phone / tax lines.
-Footer (always printed): thank-you note, collection reminder, printed by / printed on.
+Footer (always printed): thank-you note ("Thank you for your co-operation!"), collection reminder, printed by / printed on.
 Below the total: advance paid (with payment modes) and the balance.
 """
 from __future__ import annotations
@@ -42,6 +42,7 @@ def _styles():
         "lb": ParagraphStyle("lb", fontName=bold, fontSize=8, leading=9.8, alignment=TA_LEFT),
         "r": ParagraphStyle("r", fontName=reg, fontSize=8, leading=9.8, alignment=TA_RIGHT),
         "rb": ParagraphStyle("rb", fontName=bold, fontSize=8, leading=9.8, alignment=TA_RIGHT),
+        "local": ParagraphStyle("local", fontName=reg, fontSize=8.4, leading=10.4, alignment=TA_LEFT),
         "big_l": ParagraphStyle("big_l", fontName=bold, fontSize=10.5, leading=13, alignment=TA_LEFT),
         "big_r": ParagraphStyle("big_r", fontName=bold, fontSize=10.5, leading=13, alignment=TA_RIGHT),
     }
@@ -133,9 +134,16 @@ def _header(order, tenant, st, title="ORDER RECEIPT"):
 def _items(order, st):
     details = list(order.details.all())
     cols = [BODY_W * 0.46, BODY_W * 0.12, BODY_W * 0.19, BODY_W * 0.23]
-    data = [[_p("Item", st["lb"]), _p("Qty", st["rb"]), _p("Rate", st["rb"]), _p("Amount", st["rb"])]]
+    # column headings in English with the Arabic below
+    heads = [("Item", "الصنف", "lb"), ("Qty", "الكمية", "rb"), ("Rate", "السعر", "rb"), ("Amount", "المبلغ", "rb")]
+    data = [[[_p(en, st[sty]), _p(ar, st[sty])] for en, ar, sty in heads]]
     for d in details:
-        data.append([_p(d.item_name, st["l"]), _p(qty(d.nos), st["r"]), _p(amount(d.unit_price), st["r"]),
+        # item name, with the local (e.g. Arabic) name on the line below when the item has one
+        name = [_p(d.item.item_name if d.item else "", st["l"])]
+        local = (d.item.local_name or "").strip() if d.item else ""
+        if local and local != d.item.item_name:
+            name.append(_p(local, st["local"]))
+        data.append([name, _p(qty(d.nos), st["r"]), _p(amount(d.unit_price), st["r"]),
                      _p(amount(d.line_base + d.service_adjustment), st["r"])])
     t = Table(data, colWidths=cols, repeatRows=1)
     t.setStyle(TableStyle([
@@ -172,7 +180,7 @@ def _payments(order, st):
 def _footer(printed_by, printed_at, st, note="Please bring this receipt when collecting your clothes."):
     return [
         _rule(before=5, after=3),
-        _p("Thank you for your business!", st["center_b"]),
+        _p("Thank you for your co-operation!", st["center_b"]),
         _p(note, st["center"]),
         Spacer(1, 3),
         _p(f"Printed by: {printed_by}", st["center"]),
@@ -185,7 +193,7 @@ def render_receipt(order, printed_by: str) -> bytes:
     tenant = Tenant.objects.filter(pk=order.tenant_id).first()
     now = timezone.localtime()
     details = list(order.details.all())
-    services = sorted({d.service_name for d in details})
+    services = sorted({d.service_type.service_type_name for d in details if d.service_type})
     created = timezone.localtime(order.created_at) if order.created_at else None
 
     story = _header(order, tenant, st)
@@ -225,7 +233,8 @@ def _build(story, title, tenant) -> bytes:
 
 
 def render_payment_receipt(collection, printed_by: str) -> bytes:
-    """Payment receipt (one collection against an order), 80 mm thermal, same header/footer as the order receipt."""
+    """Invoice receipt (one collection against an order, with the order's items), 80 mm thermal, same header/footer
+    as the order receipt."""
     st = _styles()
     order = collection.order
     tenant = Tenant.objects.filter(pk=order.tenant_id).first()
@@ -237,7 +246,7 @@ def render_payment_receipt(collection, printed_by: str) -> bytes:
     paid_to_date = before + (collection.collected_amount if collection.active else 0)
     balance = order.total_due - paid_to_date
 
-    story = _header(order, tenant, st, title="PAYMENT RECEIPT")
+    story = _header(order, tenant, st, title="INVOICE RECEIPT")
     story.append(_kv([
         ("Receipt No", collection.receipt_no),
         ("Date", paid_at.strftime("%d/%m/%Y %H:%M") if paid_at else collection.business_date.strftime("%d/%m/%Y")),
@@ -248,7 +257,18 @@ def render_payment_receipt(collection, printed_by: str) -> bytes:
         ("Payment mode", collection.tran_type),
         ("Reference", collection.tran_ref),
     ], st))
-    story.append(Spacer(1, 5))
+    # order details right after the payment mode: the items of the order this payment is for
+    details = list(order.details.all())
+    services = sorted({d.service_type.service_type_name for d in details if d.service_type})
+    story.append(_rule(before=3, after=2))
+    story.append(_p("Order details", st["center_b"]))
+    story.append(Spacer(1, 2))
+    if services:
+        story.append(_kv([("Service", ", ".join(services))], st))
+        story.append(Spacer(1, 2))
+    story += _items(order, st)
+    story.append(_rule(before=2, after=2))
+    story.append(Spacer(1, 3))
     story.append(_totals([("AMOUNT RECEIVED", amount(collection.collected_amount), "big")], st))
     story.append(Spacer(1, 4))
     rows = [("Order total", amount(order.total_due), None)]
@@ -263,4 +283,4 @@ def render_payment_receipt(collection, printed_by: str) -> bytes:
         story += [Spacer(1, 3), _p("*** VOID ***", st["title"])]
     story += _footer(printed_by, now.strftime("%d/%m/%Y %H:%M"), st,
                      note="Please keep this receipt as proof of payment.")
-    return _build(story, f"Payment receipt {collection.receipt_no}", tenant)
+    return _build(story, f"Invoice receipt {collection.receipt_no}", tenant)

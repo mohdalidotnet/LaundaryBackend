@@ -6,3 +6,4 @@ from .inventory import (  # noqa: F401
     SupplierPayment,
 )
 from .orders import Collection, Delivery, DeliveryStatusHistory, Order, OrderDetail, OrderStatusHistory  # noqa: F401
+from .credit import CustomerInvoice, DriverCommission  # noqa: F401

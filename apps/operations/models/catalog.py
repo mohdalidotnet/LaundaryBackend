@@ -10,12 +10,16 @@ class Item(models.Model):
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     tax_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     active = models.BooleanField(default=True)
+    # added by `manage.py add_counter_features`: display order on the sale screen, and a small icon
+    # (an emoji, or a data:image/… picture of at most a few KB)
+    show_order = models.IntegerField(default=0)
+    icon = models.TextField(blank=True, null=True)
 
     class Meta:
         managed = False
         db_table = "laundary_item"
         unique_together = (("tenant_id", "item_code"),)
-        ordering = ["item_name"]
+        ordering = ["show_order", "item_name"]
 
     def __str__(self):
         return self.item_name

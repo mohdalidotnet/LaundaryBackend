@@ -2,7 +2,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .reports import views as report_views
-from .views import catalog, dashboard, finance, fleet, inventory, lookups, orders
+from .views import catalog, credit, dashboard, finance, fleet, inventory, lookups, orders
 
 router = DefaultRouter()
 router.register("items", catalog.ItemViewSet, basename="items")
@@ -12,6 +12,8 @@ router.register("drivers", fleet.DriverViewSet, basename="drivers")
 router.register("vehicles", fleet.VehicleViewSet, basename="vehicles")
 router.register("orders", orders.OrderViewSet, basename="orders")
 router.register("collections", orders.CollectionViewSet, basename="collections")
+router.register("customer-invoices", credit.CustomerInvoiceViewSet, basename="customer-invoices")
+router.register("driver-commissions", credit.DriverCommissionViewSet, basename="driver-commissions")
 router.register("deliveries", orders.DeliveryViewSet, basename="deliveries")
 router.register("materials", inventory.MaterialViewSet, basename="materials")
 router.register("suppliers", inventory.SupplierViewSet, basename="suppliers")

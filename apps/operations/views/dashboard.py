@@ -1,7 +1,7 @@
 """Dashboard KPIs and date-range reports computed from the live tables."""
 from datetime import date, timedelta
 
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -163,8 +163,8 @@ class ReportSummaryView(APIView):
                 n=Count("order_id"), amount=Sum("total_due"), balance=Sum("balance")).order_by("-amount")),
             "by_tran_type": list(collections.values("tran_type").annotate(n=Count("collection_id"),
                                                                           amount=Sum("collected_amount")).order_by("-amount")),
-            "top_items": list(lines.values("item_name").annotate(qty=Sum("nos"), amount=Sum("cost")).order_by("-amount")[:10]),
-            "top_services": list(lines.values("service_name").annotate(qty=Sum("nos"), amount=Sum("cost")).order_by("-amount")[:10]),
+            "top_items": list(lines.annotate(item_name=F("item__item_name")).values("item_name").annotate(qty=Sum("nos"), amount=Sum("cost")).order_by("-amount")[:10]),
+            "top_services": list(lines.annotate(service_name=F("service_type__service_type_name")).values("service_name").annotate(qty=Sum("nos"), amount=Sum("cost")).order_by("-amount")[:10]),
             "expenses_by_head": list(expenses.values("expense_head__expense_desc").annotate(amount=Sum("amount")).order_by("-amount")),
             "top_customers": list(orders.values("customer_id", "customer__customer_name").annotate(
                 n=Count("order_id"), amount=Sum("total_due"), balance=Sum("balance")).order_by("-amount")[:10]),

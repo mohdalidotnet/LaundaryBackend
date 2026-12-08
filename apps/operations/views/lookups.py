@@ -88,5 +88,6 @@ class LookupView(APIView):
         limit = min(int(request.query_params.get("limit", 200) or 200), 500)
         return Response([{"value": getattr(o, value_field), "label": label(o),
                           **({"tenant_id": o.tenant_id} if hasattr(o, "tenant_id") else {}),
-                          **({"inst_id": o.inst_id} if name in ("drivers", "vehicles", "branches") else {})}
+                          **({"inst_id": o.inst_id} if name in ("drivers", "vehicles", "branches") else {}),
+                          **({"customer_nature": o.customer_nature} if name == "customers" else {})}
                          for o in qs[:limit]])

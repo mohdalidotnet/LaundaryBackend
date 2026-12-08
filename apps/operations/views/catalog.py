@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.db.models import Q
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -11,6 +12,7 @@ from apps.common.viewsets import ScopedModelViewSet
 from apps.administration.models import Institution
 
 from .. import serializers as s
+from ..services.local_names import local_name
 from ..models import Item, ItemServicePrice, ServiceType
 
 
@@ -37,7 +39,39 @@ class ItemViewSet(BranchCatalogMixin, ScopedModelViewSet):
     audit_label_field = "item_name"
     search_fields = ["item_code", "item_name", "local_name"]
     filter_columns = ["active"]
-    ordering_fields = ["item_id", "item_code", "item_name", "cost"]
+    ordering_fields = ["item_id", "item_code", "item_name", "cost", "show_order"]
+    screen_actions = {"local_names": "view", "fill_local_names": "edit"}
+
+    def perform_create(self, serializer):
+        # new items go to the end of the sale screen unless an order is given
+        if not serializer.validated_data.get("show_order"):
+            tenant_id = resolve_tenant_id(self.request.user, self.request.data.get("tenant_id"))
+            last = Item.objects.filter(tenant_id=tenant_id).order_by("-show_order").values_list(
+                "show_order", flat=True).first() or 0
+            serializer.validated_data["show_order"] = last + 10
+        super().perform_create(serializer)
+
+    @extend_schema(request=s.LocalNameSerializer, responses=dict)
+    @action(detail=False, methods=["post"], url_path="local-names")
+    def local_names(self, request):
+        """Suggested local (Arabic) names for item names: {"names": [...]} -> {"Shirt": "قميص", …}."""
+        data = s.LocalNameSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        return Response({n: local_name(n) for n in data.validated_data["names"]})
+
+    @action(detail=False, methods=["post"], url_path="fill-local-names")
+    @transaction.atomic
+    def fill_local_names(self, request):
+        """Fill the local name of every item that has none (existing local names are kept)."""
+        updated = []
+        for item in self.get_queryset().filter(Q(local_name__isnull=True) | Q(local_name="")):
+            item.local_name = local_name(item.item_name)
+            if item.local_name:
+                item.save(update_fields=["local_name"])
+                updated.append({"item_id": item.item_id, "item_name": item.item_name, "local_name": item.local_name})
+        write_audit(request.user, "UPDATE", "item", 0, f"Local names filled for {len(updated)} items",
+                    tenant_id=request.user.tenant_id)
+        return Response({"updated": updated})
 
 
 class ServiceTypeViewSet(BranchCatalogMixin, ScopedModelViewSet):
@@ -73,8 +107,8 @@ class ItemServicePriceViewSet(ScopedModelViewSet):
         tenant_id = int(request.query_params.get("tenant_id") or 0) if user.is_super_admin else user.tenant_id
         if not tenant_id:
             raise ValidationError({"tenant_id": "tenant_id is required."})
-        items = list(Item.objects.filter(tenant_id=tenant_id, active=True).values(
-            "item_id", "item_code", "item_name", "local_name", "tax_percent"))
+        items = list(Item.objects.filter(tenant_id=tenant_id, active=True).order_by("show_order", "item_name").values(
+            "item_id", "item_code", "item_name", "local_name", "tax_percent", "show_order", "icon"))
         services = list(ServiceType.objects.filter(tenant_id=tenant_id, active=True).values(
             "service_type_id", "service_type_name", "service_local_name", "extra_percent", "reduction_percent"))
         rates = {f"{p.item_id}-{p.service_id}": {"price_id": p.price_id, "rate": p.rate, "active": p.active}

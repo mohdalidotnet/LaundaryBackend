@@ -18,6 +18,10 @@ TYPE_MAP = {
 }
 
 
+# columns kept in the database but no longer used (add_counter_features --drop-line-names removes them)
+RETIRED = {"custom_orders_details": {"item_name", "service_name"}}
+
+
 class Command(BaseCommand):
     help = "Compare Django models with the live database schema (read-only)."
 
@@ -54,7 +58,7 @@ class Command(BaseCommand):
                         problems.append(f"{table}.{col}: numeric({f.max_digits},{f.decimal_places}) vs ({prec},{scale})")
                     if nullable != f.null and not f.primary_key:
                         problems.append(f"{table}.{col}: null={f.null} but db nullable={nullable}")
-                for col in set(live[table]) - model_cols:
+                for col in set(live[table]) - model_cols - RETIRED.get(table, set()):
                     problems.append(f"{table}.{col}: column not mapped in model")
         unmapped = sorted(set(live) - mapped_tables - {"__EFMigrationsHistory", "django_migrations"})
         for t in unmapped:

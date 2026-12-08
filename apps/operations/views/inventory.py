@@ -1,5 +1,6 @@
 from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 
@@ -124,12 +125,50 @@ class StockTransactionViewSet(ScopedReadMixin, mixins.ListModelMixin, viewsets.G
 
 class SupplierPaymentViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
                              mixins.CreateModelMixin, viewsets.GenericViewSet):
-    queryset = SupplierPayment.objects.select_related("supplier", "inst")
+    queryset = SupplierPayment.objects.select_related("supplier", "inst", "purchase")
     serializer_class = s.SupplierPaymentSerializer
     screen_path = ("/suppliers", "/accounts")
     search_fields = ["voucher_no", "supplier__supplier_name", "tran_reference"]
     filter_columns = ["supplier_id", "purchase_id", "tran_type", "active"]
     date_range_columns = ["payment_date"]
+
+    screen_actions = {"open_bills": "view", "pay_bills": "add"}
+
+    def _supplier(self, pk):
+        supplier = scope_queryset(Supplier.objects.filter(pk=pk), self.request.user, inst_field=None).first()
+        if supplier is None:
+            raise NotFound("Supplier not found.")
+        return supplier
+
+    @extend_schema(responses=dict)
+    @action(detail=False, methods=["get"], url_path="open-bills")
+    def open_bills(self, request):
+        """Unpaid / part-paid purchases of one supplier (?supplier_id=), oldest first."""
+        supplier = self._supplier(request.query_params.get("supplier_id") or 0)
+        qs = scope_queryset(Purchase.objects.filter(supplier_id=supplier.supplier_id, active=True, balance__gt=0),
+                            request.user).order_by("purchase_date", "purchase_id")
+        return Response([{"purchase_id": p.purchase_id, "purchase_date": p.purchase_date,
+                          "supplier_reference_no": p.supplier_reference_no, "total_amount": p.total_amount,
+                          "paid_amount": p.paid_amount, "balance": p.balance} for p in qs])
+
+    @extend_schema(request=s.SupplierBillPaymentSerializer, responses=dict)
+    @action(detail=False, methods=["post"], url_path="pay-bills")
+    def pay_bills(self, request):
+        """Pay several bills of one supplier at once: {supplier_id, bills: [{purchase_id, amount}], tran_type, …}."""
+        data = s.SupplierBillPaymentSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        d = data.validated_data
+        supplier = self._supplier(d["supplier_id"])
+        visible = set(scope_queryset(Purchase.objects.filter(pk__in=[b["purchase_id"] for b in d["bills"]]),
+                                     request.user).values_list("purchase_id", flat=True))
+        if any(b["purchase_id"] not in visible for b in d["bills"]):
+            raise NotFound("Purchase not found.")
+        voucher, payments = svc.pay_supplier_bills(
+            request.user, tenant_id=supplier.tenant_id, supplier=supplier,
+            allocations=[(b["purchase_id"], b["amount"]) for b in d["bills"]], tran_type=d["tran_type"],
+            tran_reference=(d.get("tran_reference") or "").strip() or None, payment_date=d.get("payment_date"))
+        return Response({"voucher_no": voucher, "total": sum(p.amount for p in payments),
+                         "payments": self.get_serializer(payments, many=True).data}, status=status.HTTP_201_CREATED)
 
     def perform_create(self, serializer):
         user = self.request.user

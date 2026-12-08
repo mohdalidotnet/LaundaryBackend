@@ -8,14 +8,14 @@ from django.utils import timezone
 
 from apps.administration.models import NotificationLog, TenantSettings
 from apps.common.audit import write_audit
-from apps.common.constants import DeliveryStatus, OrderStatus, PaymentStatus
+from apps.common.constants import CREDIT, DeliveryStatus, OrderStatus, PaymentStatus
 from apps.common.exceptions import BusinessRuleError
 
 from ..models import (
     Collection, Delivery, DeliveryStatusHistory, Item, ItemServicePrice, Order, OrderDetail, OrderStatusHistory,
     ServiceType,
 )
-from . import numbering
+from . import credit, numbering
 from .pricing import money, payment_status, price_line
 
 logger = logging.getLogger("apps.orders")
@@ -71,7 +71,6 @@ def _write_lines(order, lines, user, status):
     now = timezone.now()
     OrderDetail.objects.bulk_create([
         OrderDetail(order=order, nos=l["nos"], item=l["item"], service_type=l["service"],
-                    item_name=l["item"].item_name, service_name=l["service"].service_type_name,
                     unit_price=l["unit_price"], tax_percent=l["item"].tax_percent,
                     extra_percent=l["service"].extra_percent, reduction_percent=l["service"].reduction_percent,
                     line_base=l["amounts"].line_base, service_adjustment=l["amounts"].service_adjustment,
@@ -143,6 +142,7 @@ def update_order_items(user, order, items, delivery_on=None):
     order.save()
     order.details.all().delete()
     _write_lines(order, lines, user, order.status)
+    credit.sync_invoice(order)
     write_audit(user, "UPDATE", "order", order.order_id, order.total_due, tenant_id=order.tenant_id,
                 inst_id=order.inst_id)
     return order
@@ -182,6 +182,7 @@ def cancel_order(user, order, reason):
     order.save()
     order.details.update(status=OrderStatus.CANCELLED)
     add_history(order, OrderStatus.CANCELLED, user, reason)
+    credit.sync_invoice(order)
     write_audit(user, "STATUS", "order", order.order_id, OrderStatus.CANCELLED, tenant_id=order.tenant_id,
                 inst_id=order.inst_id)
     return order
@@ -199,6 +200,8 @@ def collect_payment(user, order, amount, tran_type="CASH", tran_ref=None, idempo
         raise BusinessRuleError("Cannot collect payment for a cancelled order.")
     if amount <= 0:
         raise BusinessRuleError("Amount must be greater than zero.")
+    if tran_type == CREDIT:
+        raise BusinessRuleError("Credit is not a payment: choose how the money was received.")
     if amount > order.balance:
         raise BusinessRuleError(f"Amount exceeds the outstanding balance ({order.balance}).")
     now = timezone.now()
@@ -220,6 +223,7 @@ def collect_payment(user, order, amount, tran_type="CASH", tran_ref=None, idempo
         fields.append("status")
         add_history(order, OrderStatus.PAYMENTS_DONE, user, "Payment collected")
     order.save(update_fields=fields)
+    credit.sync_invoice(order)
     write_audit(user, "COLLECT", "order", order.order_id, amount, tenant_id=order.tenant_id, inst_id=order.inst_id)
     return collection
 
@@ -238,13 +242,15 @@ def void_collection(user, collection):
     order.payment_status = payment_status(order.total_due, order.advance)
     order.updated_by, order.updated_at = user.user_id, timezone.now()
     order.save(update_fields=["advance", "balance", "payment_status", "updated_by", "updated_at"])
+    credit.sync_invoice(order)
     write_audit(user, "DELETE", "collection", collection.collection_id, collection.receipt_no,
                 tenant_id=order.tenant_id, inst_id=order.inst_id)
 
 
 @transaction.atomic
 def save_delivery(user, order, *, driver=None, vehicle=None, delivery_status=DeliveryStatus.DELIVERED,
-                  received_by_name=None, notes=None):
+                  received_by_name=None, notes=None, assigned_date=None, assigned_time=None):
+    """assigned_date / assigned_time: when the order was given to the driver (defaults to now when a driver is set)."""
     order = Order.objects.select_for_update().get(pk=order.pk)
     if order.status not in (OrderStatus.READY_TO_DELIVER, OrderStatus.PAYMENTS_DONE):
         raise BusinessRuleError("Only orders that are ready or paid can be delivered.")
@@ -252,7 +258,17 @@ def save_delivery(user, order, *, driver=None, vehicle=None, delivery_status=Del
         if ref is not None and ref.tenant_id != order.tenant_id:
             raise BusinessRuleError("Driver/vehicle belongs to another tenant.")
     now = timezone.now()
+    local = timezone.localtime(now)
+    if driver is not None:
+        assigned_date = assigned_date or local.date()
+        assigned_time = (assigned_time or local.time()).replace(microsecond=0)
+        if assigned_date < order.order_date:
+            raise BusinessRuleError(
+                f"Assigned date cannot be before the order date ({order.order_date.strftime('%d/%m/%Y')}).")
+    else:
+        assigned_date = assigned_time = None
     delivery = Delivery.objects.create(
+        assigned_date=assigned_date, assigned_time=assigned_time,
         order=order, driver=driver, vehicle=vehicle, delivery_status=delivery_status, delivery_by=user.user_id,
         delivered_at=now if delivery_status == DeliveryStatus.DELIVERED else None, received_by_name=received_by_name,
         active=True, notes=notes, inst_id=order.inst_id, tenant_id=order.tenant_id, created_at=now)

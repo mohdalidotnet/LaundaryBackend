@@ -1,4 +1,7 @@
+from datetime import datetime, timedelta
+
 from django.db import transaction
+from django.utils import timezone
 from django.db.models import Count, Q, Sum
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import action
@@ -50,13 +53,42 @@ class BookingViewSet(ScopedModelViewSet):
     customer_field = "customer_id"
     driver_field = "assigned_driver_id"
     audit_entity = "booking"
-    search_fields = ["customer__customer_name", "customer__mobile", "pickup_address", "landmark"]
+    search_fields = ["customer__customer_name", "customer__mobile", "pickup_address", "landmark", "zone", "street"]
     filter_columns = ["status", "customer_id", "assigned_driver_id", "active"]
     date_range_columns = ["booking_date"]
     ordering_fields = ["booking_id", "booking_date", "booking_time", "status"]
-    screen_actions = {"set_status": "edit", "history": "view"}
+    screen_actions = {"set_status": "edit", "history": "view", "reminders": "view"}
     # bookings are marked picked up only on the Pickup screen (PickupViewSet)
     allow_picked_up = False
+    OPEN_STATUSES = [BookingStatus.REQUESTED, BookingStatus.CONFIRMED, BookingStatus.ASSIGNED]
+
+    @action(detail=False, methods=["get"])
+    def reminders(self, request):
+        """Pickups not collected yet whose pickup time is within ?lead= minutes (default 30) or already past
+        (up to ?days= days back, default 7), soonest first. Drivers get only their own."""
+        try:
+            lead = max(0, min(int(request.query_params.get("lead", 30)), 24 * 60))
+            days = max(0, min(int(request.query_params.get("days", 7)), 30))
+        except ValueError:
+            raise ValidationError({"lead": "Must be a number of minutes."})
+        now = timezone.localtime()
+        until = now + timedelta(minutes=lead)
+        qs = self.get_queryset().filter(active=True, status__in=self.OPEN_STATUSES,
+                                        booking_date__gte=now.date() - timedelta(days=days),
+                                        booking_date__lte=until.date()).order_by("booking_date", "booking_time")
+        out = []
+        tz = timezone.get_current_timezone()
+        for b in qs[:200]:
+            when = timezone.make_aware(datetime.combine(b.booking_date, b.booking_time), tz)
+            if when > until:
+                continue
+            minutes = int((when - now).total_seconds() // 60)
+            out.append({"booking_id": b.booking_id, "customer_name": b.customer.customer_name,
+                        "customer_mobile": b.customer.mobile, "booking_date": b.booking_date,
+                        "booking_time": b.booking_time, "status": b.status, "pickup_address": b.pickup_address,
+                        "landmark": b.landmark, "driver_name": getattr(b.assigned_driver, "driver_name", None),
+                        "minutes": minutes, "overdue": minutes < 0})
+        return Response({"now": now, "lead": lead, "reminders": out})
 
     def scope_values(self):
         user = self.request.user

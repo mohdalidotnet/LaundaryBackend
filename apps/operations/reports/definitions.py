@@ -397,20 +397,33 @@ def supplier_ledger(p: Params, st: Styles, width: float) -> list:
     payments = p.scope(SupplierPayment.objects.filter(active=True, supplier_id=supplier.supplier_id))
     opening = (purchases.filter(purchase_date__lt=p.date_from).aggregate(v=Sum("total_amount"))["v"] or ZERO) - \
         (payments.filter(payment_date__lt=p.date_from).aggregate(v=Sum("amount"))["v"] or ZERO)
+    # Date · Purchase # · Supplier invoice # · Due amount · Paid amount · Balance (owed to the supplier)
     entries = []
     for pu in purchases.filter(purchase_date__range=(p.date_from, p.date_to)):
-        entries.append((pu.purchase_date, (0, pu.purchase_id), "Purchase", f"#{pu.purchase_id}",
-                        f"Supplier inv. {pu.supplier_reference_no}" if pu.supplier_reference_no else "",
+        entries.append((pu.purchase_date, (0, pu.purchase_id), f"#{pu.purchase_id}", pu.supplier_reference_no,
                         pu.total_amount, ZERO))
-    for pay in payments.filter(payment_date__range=(p.date_from, p.date_to)):
-        details = " · ".join(x for x in [label(pay.tran_type), pay.tran_reference,
-                                         f"against #{pay.purchase_id}" if pay.purchase_id else "on account"] if x)
-        entries.append((pay.payment_date, (1, pay.payment_id), "Payment", pay.voucher_no, details, ZERO, pay.amount))
+    for pay in payments.filter(payment_date__range=(p.date_from, p.date_to)).select_related("purchase"):
+        entries.append((pay.payment_date, (1, pay.payment_id),
+                        f"#{pay.purchase_id}" if pay.purchase_id else "On account",
+                        pay.purchase.supplier_reference_no if pay.purchase_id and pay.purchase else None,
+                        ZERO, pay.amount))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    cols = [Col("Date", 22), Col("Purchase #", 28), Col("Supplier invoice #", 50), Col("Due amount", 34, "r"),
+            Col("Paid amount", 34, "r"), Col("Balance", 36, "r")]
+    rows = [["", "Opening balance", "", "", "", amount(opening)]]
+    bal, due, paid = opening, ZERO, ZERO
+    for d, _, purchase_no, invoice_no, debit, credit in entries:
+        bal += debit - credit
+        due, paid = due + debit, paid + credit
+        rows.append([dmy(d), purchase_no, invoice_no or "-", amount(debit) if debit else "",
+                     amount(credit) if credit else "", amount(bal)])
+    total = [f"Closing ({len(entries)} {'entry' if len(entries) == 1 else 'entries'})", "", "",
+             amount(due), amount(paid), amount(bal)]
     head = P(f"{supplier.supplier_name}" + (f" · {supplier.mobile}" if supplier.mobile else "")
              + (f" · Tax No: {supplier.tax_no}" if supplier.tax_no else ""), st.section)
-    return [head] + _ledger(st, width, opening, entries, "Purchases", "Payments",
-                            "Balance = amount owed to the supplier (purchases − payments). Cancelled purchases "
-                            "and payments are excluded.")
+    return [head, data_table(st, cols, rows, total, width), Spacer(1, 4),
+            P("Due amount = purchases, Paid amount = payments to the supplier, Balance = amount owed "
+              "(due − paid). Cancelled purchases and payments are excluded.", st.note)]
 
 
 def customer_ledger(p: Params, st: Styles, width: float) -> list:

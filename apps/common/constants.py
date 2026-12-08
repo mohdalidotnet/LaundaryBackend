@@ -65,7 +65,30 @@ class DeliveryStatus:
     ALL = [PENDING, OUT_FOR_DELIVERY, DELIVERED, FAILED]
 
 
-TRAN_TYPES = ["CASH", "UPI", "CARD", "BANK", "CHEQUE"]
+# Payment modes offered on every entry screen. CREDIT = not paid now (a credit sale, or an expense on account);
+# it is never a mode for money actually received against an order (see PAYMENT_MODES).
+TRAN_TYPES = ["CASH", "CARD", "FARWAN", "CHEQUE", "CREDIT"]
+CREDIT = "CREDIT"
+PAYMENT_MODES = [t for t in TRAN_TYPES if t != CREDIT]
+# modes found in older data (no longer offered on entry screens), still filterable in reports
+LEGACY_TRAN_TYPES = ["UPI", "BANK"]
+
+
+class CustomerNature:
+    NORMAL = "NORMAL"
+    HOUSE_DRIVER = "HOUSE_DRIVER"
+    ALL = [NORMAL, HOUSE_DRIVER]
+
+
+class InvoiceStatus:
+    OPEN = "OPEN"
+    PARTIAL = "PARTIAL"
+    PAID = "PAID"
+    CANCELLED = "CANCELLED"
+    ALL = [OPEN, PARTIAL, PAID, CANCELLED]
+
+
+
 SERVICE_MODES = ["WALK_IN", "PICKUP"]
 USER_STATUSES = ["ACTIVE", "INACTIVE", "LOCKED"]
 DEFAULT_BATCH = "DEFAULT"

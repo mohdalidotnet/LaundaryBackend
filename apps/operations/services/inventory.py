@@ -158,3 +158,40 @@ def pay_supplier(user, *, tenant_id, inst_id, supplier, purchase, amount, tran_t
     write_audit(user, "PAY", "purchase", purchase.purchase_id if purchase else supplier.supplier_id, amount,
                 tenant_id=tenant_id, inst_id=inst_id)
     return payment
+
+
+@transaction.atomic
+def pay_supplier_bills(user, *, tenant_id, supplier, allocations, tran_type, tran_reference, payment_date):
+    """One payment to a supplier settling several bills (purchases). `allocations` is [(purchase_id, amount)];
+    one supplier_payments row is written per bill, all with the same voucher number."""
+    if supplier.tenant_id != tenant_id:
+        raise BusinessRuleError("Supplier belongs to another tenant.")
+    wanted = {}
+    for purchase_id, amount in allocations:
+        amount = money(amount)
+        if amount <= 0:
+            continue
+        wanted[int(purchase_id)] = money(wanted.get(int(purchase_id), Decimal("0")) + amount)
+    if not wanted:
+        raise BusinessRuleError("Choose at least one bill and enter the amount to pay.")
+    bills = {p.purchase_id: p for p in Purchase.objects.select_for_update().filter(pk__in=wanted)}
+    voucher = numbering.timestamp_voucher("SP")
+    paid_on = payment_date or timezone.localdate()
+    payments = []
+    for purchase_id in sorted(wanted):
+        purchase, amount = bills.get(purchase_id), wanted[purchase_id]
+        if purchase is None or purchase.supplier_id != supplier.supplier_id or not purchase.active:
+            raise BusinessRuleError(f"Purchase #{purchase_id} is not an open bill of this supplier.")
+        if amount > purchase.balance:
+            raise BusinessRuleError(f"Purchase #{purchase_id}: {amount} is more than its balance ({purchase.balance}).")
+        purchase.paid_amount = money(purchase.paid_amount + amount)
+        purchase.balance = money(purchase.total_amount - purchase.paid_amount)
+        purchase.save(update_fields=["paid_amount", "balance"])
+        payments.append(SupplierPayment.objects.create(
+            supplier=supplier, purchase=purchase, amount=amount, tran_type=tran_type, tran_reference=tran_reference,
+            voucher_no=voucher, payment_date=paid_on, business_date=timezone.localdate(), active=True,
+            inst_id=purchase.inst_id, tenant_id=tenant_id, created_by=user.user_id, created_at=timezone.now()))
+    total = money(sum((p.amount for p in payments), Decimal("0")))
+    write_audit(user, "PAY", "supplier", supplier.supplier_id,
+                f"{voucher}: {total} against {len(payments)} bills", tenant_id=tenant_id)
+    return voucher, payments

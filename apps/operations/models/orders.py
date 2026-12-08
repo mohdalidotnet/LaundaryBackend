@@ -50,8 +50,7 @@ class OrderDetail(models.Model):
                              related_name="+")
     service_type = models.ForeignKey("operations.ServiceType", models.DO_NOTHING, db_column="service_type_id",
                                      db_constraint=False, related_name="+")
-    item_name = models.TextField()
-    service_name = models.TextField()
+    # item_name / service_name are not kept on the line any more (see add_counter_features): use item / service_type
     unit_price = models.DecimalField(max_digits=12, decimal_places=2)
     tax_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     extra_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
@@ -100,6 +99,9 @@ class Delivery(models.Model):
     received_by_name = models.TextField(blank=True, null=True)
     active = models.BooleanField(default=True)
     notes = models.TextField(blank=True, null=True)
+    # when the delivery was assigned to the driver, as entered (added by `manage.py add_counter_features`)
+    assigned_date = models.DateField(blank=True, null=True)
+    assigned_time = models.TimeField(blank=True, null=True)
     inst = models.ForeignKey(INST, models.DO_NOTHING, db_column="inst_id", db_constraint=False, related_name="+")
     tenant_id = models.BigIntegerField()
     created_at = models.DateTimeField(default=timezone.now)

@@ -14,6 +14,7 @@ from apps.customers.models import Booking, Customer
 from .. import serializers as s
 from ..models import Collection, Delivery, Driver, Order, Vehicle
 from ..reports.receipt import render_payment_receipt, render_receipt
+from ..services import credit as credit_svc
 from ..services import orders as svc
 
 
@@ -47,12 +48,12 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
     date_range_columns = ["order_date", "delivery_on"]
     ordering_fields = ["order_id", "order_date", "total_due", "balance", "status", "delivery_on"]
     screen_actions = {"set_status": "edit", "collect": "add", "update_items": "edit", "board": "view",
-                      "receipt": "view", "bulk_status": "edit"}
+                      "receipt": "view", "bulk_status": "edit", "credit": "add"}
 
     def get_queryset(self):
         qs = super().get_queryset()
         if self.action in ("retrieve", "receipt"):
-            qs = qs.prefetch_related("details", "history",
+            qs = qs.prefetch_related("details__item", "details__service_type", "history",
                                      Prefetch("collections", queryset=Collection.objects.select_related("customer", "inst")),
                                      Prefetch("deliveries", queryset=Delivery.objects.select_related(
                                          "driver", "vehicle", "inst", "order__customer")))
@@ -119,6 +120,17 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
         d = data.validated_data
         svc.collect_payment(request.user, order, d["amount"], d["tran_type"], d.get("tran_ref"),
                             d.get("idempotency_key") or None)
+        return Response(self._detail(order))
+
+    @extend_schema(request=s.PutOnCreditSerializer, responses=s.OrderDetailViewSerializer)
+    @action(detail=True, methods=["post"])
+    def credit(self, request, pk=None):
+        """Collect with mode Credit: the unpaid balance goes on the customer's account (act_customer_invoices)."""
+        order = self.get_object()
+        data = s.PutOnCreditSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        credit_svc.create_invoice(request.user, order, data.validated_data.get("due_date"),
+                                  (data.validated_data.get("notes") or "").strip() or None)
         return Response(self._detail(order))
 
     @extend_schema(request=s.OrderBulkStatusSerializer, responses=OpenApiTypes.OBJECT)
@@ -194,18 +206,32 @@ class CollectionViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveM
     def perform_destroy(self, instance):
         svc.void_collection(self.request.user, instance)
 
+    @extend_schema(request=s.PutOnCreditSerializer, responses=s.CustomerInvoiceSerializer)
+    @action(detail=False, methods=["post"])
+    def credit(self, request):
+        """Payments screen (and drivers on delivery): mode Credit puts the order's balance on the customer's account."""
+        data = s.PutOnCreditSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        d = data.validated_data
+        order = scope_queryset(Order.objects.filter(pk=d.get("order_id")), request.user).first()
+        if order is None:
+            raise NotFound("Order not found.")
+        inv = credit_svc.create_invoice(request.user, order, d.get("due_date"), (d.get("notes") or "").strip() or None)
+        return Response(s.CustomerInvoiceSerializer(inv, context={"request": request}).data, status=status.HTTP_201_CREATED)
+
     @extend_schema(responses={(200, "application/pdf"): OpenApiResponse(OpenApiTypes.BINARY)},
                    parameters=[OpenApiParameter("download", bool)])
     @action(detail=True, methods=["get"])
     def receipt(self, request, pk=None):
-        """80 mm thermal-printer payment receipt (PDF) for one collection."""
+        """80 mm thermal-printer invoice receipt (PDF) for one collection, with the order's items."""
         col = self.get_object()
-        order = Order.objects.select_related("customer", "inst").prefetch_related("collections").get(pk=col.order_id)
+        order = Order.objects.select_related("customer", "inst").prefetch_related(
+            "collections", "details__item", "details__service_type").get(pk=col.order_id)
         col.order = order
         pdf = render_payment_receipt(col, request.user.user_full_name or request.user.username)
         disposition = "attachment" if request.query_params.get("download") in ("1", "true") else "inline"
         resp = HttpResponse(pdf, content_type="application/pdf")
-        resp["Content-Disposition"] = f'{disposition}; filename="payment_{col.receipt_no}.pdf"'
+        resp["Content-Disposition"] = f'{disposition}; filename="invoice_receipt_{col.receipt_no}.pdf"'
         resp["Cache-Control"] = "no-store"
         return resp
 
@@ -217,7 +243,7 @@ class DeliveryViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveMod
     driver_field = "driver_id"
     search_fields = ["order__order_no", "order__customer__customer_name", "received_by_name", "notes"]
     filter_columns = ["delivery_status", "driver_id", "vehicle_id", "order_id", "active"]
-    ordering_fields = ["delivery_id", "created_at", "delivered_at"]
+    ordering_fields = ["delivery_id", "created_at", "delivered_at", "assigned_date"]
     date_range_columns = ["created_at__date"]  # ?created_at_from=&created_at_to=
     screen_actions = {"set_status": "edit", "history": "view", "ready": "view"}
 
@@ -240,7 +266,8 @@ class DeliveryViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveMod
         vehicle = Vehicle.objects.filter(pk=d.get("vehicle_id")).first() if d.get("vehicle_id") else None
         delivery = svc.save_delivery(user, order, driver=driver, vehicle=vehicle,
                                      delivery_status=d["delivery_status"],
-                                     received_by_name=d.get("received_by_name"), notes=d.get("notes"))
+                                     received_by_name=d.get("received_by_name"), notes=d.get("notes"),
+                                     assigned_date=d.get("assigned_date"), assigned_time=d.get("assigned_time"))
         return Response(s.DeliverySerializer(delivery, context={"request": request}).data,
                         status=status.HTTP_201_CREATED)
 

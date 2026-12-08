@@ -2,11 +2,11 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from apps.common.constants import SERVICE_MODES, TRAN_TYPES, DeliveryStatus, OrderStatus
+from apps.common.constants import PAYMENT_MODES, SERVICE_MODES, TRAN_TYPES, DeliveryStatus, OrderStatus
 from apps.common.serializers import ColumnNameModelSerializer
 
 from .models import (
-    Collection, DailyExpense, DailyPayment, DailyReceipt, Delivery, DeliveryStatusHistory, Driver, Item,
+    Collection, CustomerInvoice, DailyExpense, DriverCommission, DailyPayment, DailyReceipt, Delivery, DeliveryStatusHistory, Driver, Item,
     ItemServicePrice, Material, MaterialDistribution, MaterialStock, Order, OrderDetail, OrderStatusHistory, Purchase,
     PurchaseDetail, ServiceType, StockTransaction, Supplier, SupplierPayment, Vehicle,
 )
@@ -51,6 +51,33 @@ class ItemSerializer(ColumnNameModelSerializer):
 
     validate_cost = staticmethod(non_negative)
     validate_tax_percent = staticmethod(percent)
+
+    ICON_TYPES = ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,",
+                  "data:image/gif;base64,")
+    ICON_MAX = 120_000  # characters of a data URL (~90 KB picture); the apps shrink pictures to 96 px first
+
+    def validate_icon(self, value):
+        value = (value or "").strip() or None
+        if value is None:
+            return None
+        if value.startswith("data:"):
+            if not value.startswith(self.ICON_TYPES):
+                raise serializers.ValidationError("The picture must be PNG, JPEG, WEBP or GIF.")
+            if len(value) > self.ICON_MAX:
+                raise serializers.ValidationError("The picture is too large: use a smaller image.")
+            return value
+        if len(value) > 16:
+            raise serializers.ValidationError("Use an emoji or a small picture as the icon.")
+        return value
+
+    def validate_show_order(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("Cannot be negative.")
+        return value
+
+
+class LocalNameSerializer(serializers.Serializer):
+    names = serializers.ListField(child=serializers.CharField(max_length=200), min_length=1, max_length=500)
 
 
 class ServiceTypeSerializer(ColumnNameModelSerializer):
@@ -113,6 +140,11 @@ class VehicleSerializer(ColumnNameModelSerializer):
 
 # ------------------------------------------------------------------ orders
 class OrderDetailSerializer(ColumnNameModelSerializer):
+    # names are read from the item / service tables (the line no longer stores them)
+    item_name = serializers.CharField(source="item.item_name", read_only=True, default=None)
+    item_local_name = serializers.CharField(source="item.local_name", read_only=True, default=None)
+    service_name = serializers.CharField(source="service_type.service_type_name", read_only=True, default=None)
+
     class Meta:
         model = OrderDetail
         fields = "__all__"
@@ -152,6 +184,49 @@ class DeliverySerializer(ColumnNameModelSerializer):
         fields = "__all__"
 
 
+class CustomerInvoiceSerializer(ColumnNameModelSerializer):
+    customer_name = serializers.CharField(source="customer.customer_name", read_only=True)
+    customer_mobile = serializers.CharField(source="customer.mobile", read_only=True)
+    order_no = serializers.CharField(source="order.order_no", read_only=True)
+    order_status = serializers.CharField(source="order.status", read_only=True)
+    inst_name = serializers.CharField(**INST_NAME)
+
+    class Meta:
+        model = CustomerInvoice
+        fields = "__all__"
+
+
+class CustomerCollectSerializer(serializers.Serializer):
+    customer_id = serializers.IntegerField()
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, validators=[positive])
+    tran_type = serializers.ChoiceField(choices=PAYMENT_MODES, default="CASH")
+    tran_ref = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    invoice_ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
+    idempotency_key = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=80)
+
+
+class DriverCommissionSerializer(ColumnNameModelSerializer):
+    customer_name = serializers.CharField(source="customer.customer_name", read_only=True)
+    customer_mobile = serializers.CharField(source="customer.mobile", read_only=True)
+    inst_name = serializers.CharField(**INST_NAME)
+
+    class Meta:
+        model = DriverCommission
+        fields = "__all__"
+
+
+class DriverCommissionCreateSerializer(serializers.Serializer):
+    customer_id = serializers.IntegerField()
+    upto_order_id = serializers.IntegerField(required=False, allow_null=True)
+    commission_percent = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True,
+                                                  validators=[percent])
+    commission_amount = serializers.DecimalField(max_digits=12, decimal_places=2, validators=[positive])
+    commission_date = serializers.DateField(required=False, allow_null=True)
+    tran_type = serializers.ChoiceField(choices=PAYMENT_MODES, default="CASH")
+    tran_ref = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    notes = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+
 class OrderListSerializer(ColumnNameModelSerializer):
     customer_name = serializers.CharField(source="customer.customer_name", read_only=True)
     customer_mobile = serializers.CharField(source="customer.mobile", read_only=True)
@@ -164,6 +239,13 @@ class OrderListSerializer(ColumnNameModelSerializer):
 
 class OrderDetailViewSerializer(OrderListSerializer):
     details = OrderDetailSerializer(many=True, read_only=True)
+    credit_invoice = serializers.SerializerMethodField()
+
+    def get_credit_invoice(self, obj):
+        inv = CustomerInvoice.objects.filter(order_id=obj.pk, active=True).first()
+        return None if inv is None else {"invoice_id": inv.invoice_id, "invoice_no": inv.invoice_no,
+                                         "invoice_amount": inv.invoice_amount, "balance": inv.balance,
+                                         "status": inv.status}
     history = OrderHistorySerializer(many=True, read_only=True)
     collections = CollectionSerializer(many=True, read_only=True)
     deliveries = DeliverySerializer(many=True, read_only=True)
@@ -177,7 +259,8 @@ class OrderLineInputSerializer(serializers.Serializer):
 
 class PaymentInputSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, validators=[positive])
-    tran_type = serializers.ChoiceField(choices=TRAN_TYPES, default="CASH")
+    # money received; Credit is chosen on the collection screens (PutOnCreditSerializer)
+    tran_type = serializers.ChoiceField(choices=PAYMENT_MODES, default="CASH")
     tran_ref = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     idempotency_key = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=100)
 
@@ -220,6 +303,13 @@ class CollectionCreateSerializer(PaymentInputSerializer):
     order_id = serializers.IntegerField()
 
 
+class PutOnCreditSerializer(serializers.Serializer):
+    """Collection screens: the customer does not pay now – the order's balance goes on their account."""
+    order_id = serializers.IntegerField(required=False)
+    due_date = serializers.DateField(required=False, allow_null=True)
+    notes = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+
 class DeliveryCreateSerializer(serializers.Serializer):
     order_id = serializers.IntegerField()
     driver_id = serializers.IntegerField(required=False, allow_null=True)
@@ -227,6 +317,9 @@ class DeliveryCreateSerializer(serializers.Serializer):
     delivery_status = serializers.ChoiceField(choices=DeliveryStatus.ALL, default=DeliveryStatus.DELIVERED)
     received_by_name = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     notes = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    # given to a driver: when it was assigned (defaults to now)
+    assigned_date = serializers.DateField(required=False, allow_null=True)
+    assigned_time = serializers.TimeField(required=False, allow_null=True)
 
 
 class DeliveryStatusSerializer(serializers.Serializer):
@@ -333,6 +426,7 @@ class StockTransactionSerializer(ColumnNameModelSerializer):
 
 class SupplierPaymentSerializer(ColumnNameModelSerializer):
     supplier_name = serializers.CharField(source="supplier.supplier_name", read_only=True, default=None)
+    supplier_reference_no = serializers.CharField(source="purchase.supplier_reference_no", read_only=True, default=None)
     inst_name = serializers.CharField(**INST_NAME)
 
     class Meta:
@@ -343,9 +437,24 @@ class SupplierPaymentSerializer(ColumnNameModelSerializer):
     validate_amount = staticmethod(positive)
 
     def validate_tran_type(self, value):
-        if value not in TRAN_TYPES:
-            raise serializers.ValidationError(f"Must be one of {', '.join(TRAN_TYPES)}.")
+        # money paid out: CREDIT is not a payment
+        if value not in PAYMENT_MODES:
+            raise serializers.ValidationError(f"Must be one of {', '.join(PAYMENT_MODES)}.")
         return value
+
+
+class BillAllocationSerializer(serializers.Serializer):
+    purchase_id = serializers.IntegerField()
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
+
+
+class SupplierBillPaymentSerializer(serializers.Serializer):
+    """Pay several bills of one supplier in one voucher."""
+    supplier_id = serializers.IntegerField()
+    bills = BillAllocationSerializer(many=True, allow_empty=False)
+    tran_type = serializers.ChoiceField(choices=PAYMENT_MODES, default="CASH")
+    tran_reference = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    payment_date = serializers.DateField(required=False, allow_null=True)
 
 
 # ------------------------------------------------------------------ finance
