@@ -120,7 +120,7 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
         data.is_valid(raise_exception=True)
         d = data.validated_data
         svc.collect_payment(request.user, order, d["amount"], d["tran_type"], d.get("tran_ref"),
-                            d.get("idempotency_key") or None)
+                            d.get("idempotency_key") or None, discount=d.get("discount") or 0)
         return Response(self._detail(order))
 
     @extend_schema(request=s.PutOnCreditSerializer, responses=s.OrderDetailViewSerializer)
@@ -209,7 +209,7 @@ class CollectionViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveM
         if order is None:
             raise NotFound("Order not found.")
         col = svc.collect_payment(request.user, order, d["amount"], d["tran_type"], d.get("tran_ref"),
-                                  d.get("idempotency_key") or None)
+                                  d.get("idempotency_key") or None, discount=d.get("discount") or 0)
         return Response(s.CollectionSerializer(col, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
     def perform_destroy(self, instance):

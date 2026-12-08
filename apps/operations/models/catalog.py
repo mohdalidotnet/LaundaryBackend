@@ -33,11 +33,13 @@ class ServiceType(models.Model):
     reduction_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     active = models.BooleanField(default=True)
     service_local_name = models.TextField(blank=True, null=True)
+    # added by `manage.py add_counter_features`: order of the services on the sale and price screens
+    show_order = models.IntegerField(default=0)
 
     class Meta:
         managed = False
         db_table = "service_types"
-        ordering = ["service_type_name"]
+        ordering = ["show_order", "service_type_name"]
 
     def __str__(self):
         return self.service_type_name

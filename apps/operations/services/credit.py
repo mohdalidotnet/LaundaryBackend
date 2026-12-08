@@ -27,7 +27,8 @@ def sync_invoice(order):
     inv = CustomerInvoice.objects.filter(order_id=order.pk, active=True).first()
     if inv is None:
         return None
-    inv.invoice_amount, inv.paid_amount, inv.balance = order.total_due, order.advance, order.balance
+    # paid = settled so far (money collected and any discount given)
+    inv.invoice_amount, inv.paid_amount, inv.balance = order.total_due, order.total_due - order.balance, order.balance
     inv.status = _status(inv, order)
     inv.updated_at = timezone.now()
     inv.save(update_fields=["invoice_amount", "paid_amount", "balance", "status", "updated_at"])
@@ -48,7 +49,7 @@ def create_invoice(user, order, due_date=None, notes=None):
     inv = CustomerInvoice(
         invoice_no=f"TMP-{uuid.uuid4().hex}", customer_id=order.customer_id, order=order,
         invoice_date=order.order_date, due_date=due_date, invoice_amount=order.total_due,
-        paid_amount=order.advance, balance=order.balance, status=InvoiceStatus.OPEN, notes=notes, active=True,
+        paid_amount=order.total_due - order.balance, balance=order.balance, status=InvoiceStatus.OPEN, notes=notes, active=True,
         inst_id=order.inst_id, tenant_id=order.tenant_id, created_by=user.user_id, created_at=now)
     inv.status = _status(inv, order)
     inv.save()
@@ -61,9 +62,10 @@ def create_invoice(user, order, due_date=None, notes=None):
 
 @transaction.atomic
 def collect_from_customer(user, customer, amount, tran_type="CASH", tran_ref=None, invoice_ids=None,
-                          idempotency_key=None):
-    """Customer Collection: take one payment from a customer and settle their open credit invoices,
-    oldest first (or only `invoice_ids`). Each invoice gets its own customer_collection receipt."""
+                          idempotency_key=None, discount=0):
+    """Customer Collection: take one payment (plus an optional discount) from a customer and settle their open
+    credit invoices, oldest first (or only `invoice_ids`). Each invoice gets its own customer_collection receipt.
+    The money settles the oldest invoices first; the discount covers what the money leaves of the next ones."""
     from .orders import collect_payment
 
     if tran_type not in PAYMENT_MODES:
@@ -72,9 +74,11 @@ def collect_from_customer(user, customer, amount, tran_type="CASH", tran_ref=Non
     done = list(Collection.objects.filter(customer_id=customer.pk, idempotency_key__startswith=f"{key}-inv"))
     if done:
         return done
-    amount = money(amount)
-    if amount <= 0:
-        raise BusinessRuleError("Amount must be greater than zero.")
+    amount, discount = money(amount), money(discount or 0)
+    if amount < 0 or discount < 0:
+        raise BusinessRuleError("Amount and discount cannot be negative.")
+    if amount + discount <= 0:
+        raise BusinessRuleError("Enter an amount or a discount.")
     invoices = CustomerInvoice.objects.select_for_update().filter(
         customer=customer, active=True, balance__gt=0, status__in=[InvoiceStatus.OPEN, InvoiceStatus.PARTIAL])
     if invoice_ids:
@@ -83,16 +87,19 @@ def collect_from_customer(user, customer, amount, tran_type="CASH", tran_ref=Non
     outstanding = sum((i.balance for i in invoices), Decimal(0))
     if not invoices:
         raise BusinessRuleError("This customer has no open credit invoices.")
-    if amount > outstanding:
-        raise BusinessRuleError(f"Amount exceeds the outstanding credit ({outstanding}).")
-    left, collections = amount, []
+    if amount + discount > outstanding:
+        raise BusinessRuleError(f"Amount{' and discount' if discount else ''} exceed the outstanding credit "
+                                f"({outstanding}).")
+    cash_left, disc_left, collections = amount, discount, []
     for inv in invoices:
-        if left <= 0:
+        if cash_left + disc_left <= 0:
             break
-        part = min(left, inv.balance)
-        collections.append(collect_payment(user, inv.order, part, tran_type, tran_ref,
-                                           idempotency_key=f"{key}-inv{inv.invoice_id}"))
-        left = money(left - part)
+        part = min(cash_left + disc_left, inv.balance)
+        cash = min(cash_left, part)
+        disc = money(part - cash)
+        collections.append(collect_payment(user, inv.order, cash, tran_type, tran_ref,
+                                           idempotency_key=f"{key}-inv{inv.invoice_id}", discount=disc))
+        cash_left, disc_left = money(cash_left - cash), money(disc_left - disc)
     return collections
 
 
@@ -177,8 +184,10 @@ def customer_ledger(customer, date_from=None, date_to=None):
     for c in cols:
         d = timezone.localtime(c.collected_date, tz).date() if c.collected_date else None
         entries.append({"date": d, "kind": "PAYMENT", "order_id": c.order_id, "order_no": c.order.order_no if c.order_id else None,
-                        "ref": f"{c.receipt_no} · {c.tran_type}{f' {c.tran_ref}' if c.tran_ref else ''}",
-                        "due_amount": Decimal("0.00"), "collected_amount": money(c.collected_amount),
+                        "ref": f"{c.receipt_no} · {c.tran_type}{f' {c.tran_ref}' if c.tran_ref else ''}"
+                               + (f" · discount {money(c.discount_amount)}" if c.discount_amount else ""),
+                        # a discount settles the order like money received
+                        "due_amount": Decimal("0.00"), "collected_amount": money(c.collected_amount + c.discount_amount),
                         "_sort": (d, 1, c.collection_id)})
     entries.sort(key=lambda e: e["_sort"])
 

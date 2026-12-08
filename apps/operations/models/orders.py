@@ -135,6 +135,9 @@ class Collection(models.Model):
     customer = models.ForeignKey("customers.Customer", models.DO_NOTHING, db_column="customer_id",
                                  db_constraint=False, related_name="+")
     collected_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    # added by `manage.py add_counter_features`: discount given with this payment. It settles part of the order
+    # like the amount collected, but is not money received (cash reports use collected_amount only).
+    discount_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     receipt_no = models.TextField()
     tran_type = models.TextField()
     tran_ref = models.TextField(blank=True, null=True)

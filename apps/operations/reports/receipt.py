@@ -3,7 +3,8 @@
 One continuous page, 80 mm wide and exactly as tall as the content, black only.
 Header (always printed): logo, tenant, branch, address / phone / tax lines.
 Footer (always printed): thank-you note ("Thank you for your co-operation!"), collection reminder, printed by / printed on.
-Below the total: advance paid (with payment modes) and the balance.
+Below the total: advance paid (with payment modes) and the balance, then the customer's previous unpaid orders
+(previous balance) and the total outstanding.
 """
 from __future__ import annotations
 
@@ -159,13 +160,16 @@ def _items(order, st):
 
 def _payments(order, st):
     active = [c for c in order.collections.all() if c.active]
-    modes = sorted({c.tran_type for c in active})
+    modes = sorted({c.tran_type for c in active if c.collected_amount > 0})
     rows = [("Sub total", amount(order.item_total), None)]
     if order.service_amount:
         rows.append(("Service adj.", amount(order.service_amount), None))
     if order.tax_amount:
         rows.append(("Tax", amount(order.tax_amount), None))
     rows.append(("TOTAL", amount(order.total_due), "big"))
+    discount = sum((c.discount_amount for c in active), Decimal(0))
+    if discount > 0:
+        rows.append(("Discount", amount(discount), "bold"))
     if order.advance and order.advance > 0:
         label = "Advance paid" + (f" ({', '.join(modes)})" if modes else "")
         rows.append((label, amount(order.advance), "bold"))
@@ -175,6 +179,33 @@ def _payments(order, st):
     if status:
         out += [Spacer(1, 2), _p(f"Payment: {status}", st["center_b"])]
     return out
+
+
+PREVIOUS_LIMIT = 8  # previous unpaid orders listed one by one; the rest are summed in one line
+
+
+def previous_unpaid(order):
+    """The customer's earlier orders (before this one) that are not fully paid, oldest first. Cancelled orders are
+    left out. Orders put on credit count too: their balance stays on the order until it is collected."""
+    from ..models import Order
+
+    return list(Order.objects.filter(customer_id=order.customer_id, order_id__lt=order.order_id, balance__gt=0)
+                .exclude(status="CANCELLED").order_by("order_id").only("order_id", "order_no", "order_date", "balance"))
+
+
+def _previous(order, current_balance, st):
+    """Previous balance block: the earlier unpaid orders, their total and the total outstanding."""
+    prev = previous_unpaid(order)
+    if not prev:
+        return []
+    total = sum((o.balance for o in prev), Decimal(0))
+    rows = [(f"{o.order_no}  {o.order_date.strftime('%d/%m/%Y')}", amount(o.balance), None) for o in prev[:PREVIOUS_LIMIT]]
+    if len(prev) > PREVIOUS_LIMIT:
+        rest = prev[PREVIOUS_LIMIT:]
+        rows.append((f"{len(rest)} more orders", amount(sum((o.balance for o in rest), Decimal(0))), None))
+    rows += [(f"Previous balance ({len(prev)} order{'s' if len(prev) != 1 else ''})", amount(total), "bold"),
+             ("TOTAL OUTSTANDING", amount(max(current_balance, Decimal(0)) + total), "big")]
+    return [_rule(before=4, after=2), _p("Previous unpaid orders", st["center_b"]), Spacer(1, 2), _totals(rows, st)]
 
 
 def _footer(printed_by, printed_at, st, note="Please bring this receipt when collecting your clothes."):
@@ -212,6 +243,8 @@ def render_receipt(order, printed_by: str) -> bytes:
     story += _payments(order, st)
     if order.status == "CANCELLED":
         story += [Spacer(1, 3), _p("*** CANCELLED ***", st["title"])]
+    else:
+        story += _previous(order, order.balance, st)
     story += _footer(printed_by, now.strftime("%d/%m/%Y %H:%M"), st)
     return _build(story, f"Receipt {order.order_no}", tenant)
 
@@ -242,9 +275,12 @@ def render_payment_receipt(collection, printed_by: str) -> bytes:
     paid_at = timezone.localtime(collection.collected_date) if collection.collected_date else None
     active = [c for c in order.collections.all() if c.active]
     # what had been paid before this payment, to show the order's position at the time of the receipt
-    before = sum((c.collected_amount for c in active if c.collection_id < collection.collection_id), Decimal(0))
+    earlier = [c for c in active if c.collection_id < collection.collection_id]
+    before = sum((c.collected_amount for c in earlier), Decimal(0))
+    disc_before = sum((c.discount_amount for c in earlier), Decimal(0))
     paid_to_date = before + (collection.collected_amount if collection.active else 0)
-    balance = order.total_due - paid_to_date
+    disc_to_date = disc_before + (collection.discount_amount if collection.active else 0)
+    balance = order.total_due - paid_to_date - disc_to_date
 
     story = _header(order, tenant, st, title="INVOICE RECEIPT")
     story.append(_kv([
@@ -269,18 +305,29 @@ def render_payment_receipt(collection, printed_by: str) -> bytes:
     story += _items(order, st)
     story.append(_rule(before=2, after=2))
     story.append(Spacer(1, 3))
-    story.append(_totals([("AMOUNT RECEIVED", amount(collection.collected_amount), "big")], st))
+    received = [("AMOUNT RECEIVED", amount(collection.collected_amount), "big")]
+    if collection.discount_amount:
+        received.append(("DISCOUNT", amount(collection.discount_amount), "bold"))
+    story.append(_totals(received, st))
     story.append(Spacer(1, 4))
     rows = [("Order total", amount(order.total_due), None)]
     if before > 0:
         rows.append(("Paid earlier", amount(before), None))
-    rows += [("This payment", amount(collection.collected_amount), None),
-             ("Paid to date", amount(paid_to_date), "bold"),
-             ("BALANCE DUE" if balance > 0 else "BALANCE", amount(balance), "big")]
+    if disc_before > 0:
+        rows.append(("Discount earlier", amount(disc_before), None))
+    rows.append(("This payment", amount(collection.collected_amount), None))
+    if collection.discount_amount:
+        rows.append(("Discount", amount(collection.discount_amount), None))
+    rows.append(("Paid to date", amount(paid_to_date), "bold"))
+    if disc_to_date > 0 and disc_to_date != collection.discount_amount:
+        rows.append(("Discount to date", amount(disc_to_date), "bold"))
+    rows.append(("BALANCE DUE" if balance > 0 else "BALANCE", amount(balance), "big"))
     story.append(_totals(rows, st))
     story += [Spacer(1, 2), _p("Fully paid" if balance <= 0 else "Partly paid", st["center_b"])]
     if not collection.active:
         story += [Spacer(1, 3), _p("*** VOID ***", st["title"])]
+    elif order.status != "CANCELLED":
+        story += _previous(order, balance, st)
     story += _footer(printed_by, now.strftime("%d/%m/%Y %H:%M"), st,
                      note="Please keep this receipt as proof of payment.")
     return _build(story, f"Invoice receipt {collection.receipt_no}", tenant)

@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, time, timedelta
 
 from django.db import IntegrityError, transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from apps.administration.models import NotificationLog, TenantSettings
@@ -55,16 +56,31 @@ def _build_lines(tenant_id, items):
     return lines
 
 
+def order_discount(order):
+    """Discount given on the order's active payments (customer_collection.discount_amount)."""
+    if not order.pk:
+        return money(0)
+    return money(Collection.objects.filter(order_id=order.pk, active=True).aggregate(
+        v=Sum("discount_amount"))["v"] or 0)
+
+
+def _settle(order, discount=None):
+    """Balance and payment status from the total, the amount paid (advance) and the discount given."""
+    discount = order_discount(order) if discount is None else discount
+    order.balance = money(order.total_due - order.advance - discount)
+    order.payment_status = payment_status(order.total_due, order.advance + discount)
+
+
 def _apply_totals(order, lines):
     order.total_item = len(lines)
     order.item_total = money(sum(l["amounts"].line_base for l in lines))
     order.service_amount = money(sum(l["amounts"].service_adjustment for l in lines))
     order.tax_amount = money(sum(l["amounts"].tax_amount for l in lines))
     order.total_due = money(sum(l["amounts"].cost for l in lines))
-    if order.advance > order.total_due:
-        raise BusinessRuleError("Order total cannot be less than the amount already paid.")
-    order.balance = money(order.total_due - order.advance)
-    order.payment_status = payment_status(order.total_due, order.advance)
+    discount = order_discount(order)
+    if order.advance + discount > order.total_due:
+        raise BusinessRuleError("Order total cannot be less than the amount already paid (with discount).")
+    _settle(order, discount)
 
 
 def _write_lines(order, lines, user, status):
@@ -117,9 +133,10 @@ def create_order(user, *, tenant_id, inst_id, customer, items, booking=None, ord
     _write_lines(order, lines, user, OrderStatus.COLLECTED_TAGGED)
     add_history(order, OrderStatus.COLLECTED_TAGGED, user, "Order created")
 
-    if payment and money(payment.get("amount")) > 0:
-        collect_payment(user, order, payment["amount"], payment.get("tran_type", "CASH"), payment.get("tran_ref"),
-                        idempotency_key=f"{order.idempotency_key}-advance")
+    if payment and (money(payment.get("amount")) > 0 or money(payment.get("discount")) > 0):
+        collect_payment(user, order, payment.get("amount") or 0, payment.get("tran_type", "CASH"),
+                        payment.get("tran_ref"), idempotency_key=f"{order.idempotency_key}-advance",
+                        discount=payment.get("discount") or 0)
         order.refresh_from_db()
 
     NotificationLog.objects.create(
@@ -174,7 +191,7 @@ def change_status(user, order, status, note=None):
 def cancel_order(user, order, reason):
     if not reason:
         raise BusinessRuleError("A cancellation reason is required.")
-    if order.advance > 0:
+    if order.advance > 0 or order.collections.filter(active=True).exists():
         raise BusinessRuleError("Refund/void the collected payments before cancelling this order.")
     order.status = OrderStatus.CANCELLED
     order.cancelled_reason, order.cancelled_by = reason, user.user_id
@@ -189,24 +206,29 @@ def cancel_order(user, order, reason):
 
 
 @transaction.atomic
-def collect_payment(user, order, amount, tran_type="CASH", tran_ref=None, idempotency_key=None):
+def collect_payment(user, order, amount, tran_type="CASH", tran_ref=None, idempotency_key=None, discount=0):
+    """Payment against an order: `amount` received plus an optional `discount`; both lower the balance."""
     order = Order.objects.select_for_update().get(pk=order.pk)
     if idempotency_key:
         dup = Collection.objects.filter(order=order, idempotency_key=idempotency_key).first()
         if dup:
             return dup
-    amount = money(amount)
+    amount, discount = money(amount), money(discount or 0)
     if order.status == OrderStatus.CANCELLED:
         raise BusinessRuleError("Cannot collect payment for a cancelled order.")
-    if amount <= 0:
+    if amount < 0 or discount < 0:
+        raise BusinessRuleError("Amount and discount cannot be negative.")
+    if amount + discount <= 0:
         raise BusinessRuleError("Amount must be greater than zero.")
     if tran_type == CREDIT:
         raise BusinessRuleError("Credit is not a payment: choose how the money was received.")
-    if amount > order.balance:
-        raise BusinessRuleError(f"Amount exceeds the outstanding balance ({order.balance}).")
+    if amount + discount > order.balance:
+        raise BusinessRuleError(f"Amount{' and discount' if discount else ''} exceed the outstanding balance "
+                                f"({order.balance}).")
     now = timezone.now()
     collection = Collection.objects.create(
-        order=order, customer_id=order.customer_id, collected_amount=amount, receipt_no=f"TMP-{uuid.uuid4().hex}",
+        order=order, customer_id=order.customer_id, collected_amount=amount, discount_amount=discount,
+        receipt_no=f"TMP-{uuid.uuid4().hex}",
         tran_type=tran_type, tran_ref=tran_ref, idempotency_key=idempotency_key or str(uuid.uuid4()),
         collected_date=now, business_date=timezone.localdate(), active=True, created_by=user.user_id,
         created_at=now, inst_id=order.inst_id, tenant_id=order.tenant_id)
@@ -214,8 +236,7 @@ def collect_payment(user, order, amount, tran_type="CASH", tran_ref=None, idempo
     collection.save(update_fields=["receipt_no"])
 
     order.advance = money(order.advance + amount)
-    order.balance = money(order.total_due - order.advance)
-    order.payment_status = payment_status(order.total_due, order.advance)
+    _settle(order)
     order.updated_by, order.updated_at = user.user_id, now
     fields = ["advance", "balance", "payment_status", "updated_by", "updated_at"]
     if order.balance == 0 and order.status not in (OrderStatus.PAYMENTS_DONE, *OrderStatus.CLOSED):
@@ -224,7 +245,8 @@ def collect_payment(user, order, amount, tran_type="CASH", tran_ref=None, idempo
         add_history(order, OrderStatus.PAYMENTS_DONE, user, "Payment collected")
     order.save(update_fields=fields)
     credit.sync_invoice(order)
-    write_audit(user, "COLLECT", "order", order.order_id, amount, tenant_id=order.tenant_id, inst_id=order.inst_id)
+    write_audit(user, "COLLECT", "order", order.order_id, f"{amount}" + (f" + discount {discount}" if discount else ""),
+                tenant_id=order.tenant_id, inst_id=order.inst_id)
     return collection
 
 
@@ -238,8 +260,7 @@ def void_collection(user, collection):
     collection.active = False
     collection.save(update_fields=["active"])
     order.advance = money(order.advance - collection.collected_amount)
-    order.balance = money(order.total_due - order.advance)
-    order.payment_status = payment_status(order.total_due, order.advance)
+    _settle(order)
     order.updated_by, order.updated_at = user.user_id, timezone.now()
     order.save(update_fields=["advance", "balance", "payment_status", "updated_by", "updated_at"])
     credit.sync_invoice(order)

@@ -54,7 +54,7 @@ class ItemSerializer(ColumnNameModelSerializer):
 
     ICON_TYPES = ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,",
                   "data:image/gif;base64,")
-    ICON_MAX = 120_000  # characters of a data URL (~90 KB picture); the apps shrink pictures to 96 px first
+    ICON_MAX = 120_000  # characters of a data URL (~90 KB picture); the apps shrink pictures to 160 px first
 
     def validate_icon(self, value):
         value = (value or "").strip() or None
@@ -87,6 +87,11 @@ class ServiceTypeSerializer(ColumnNameModelSerializer):
 
     validate_extra_percent = staticmethod(percent)
     validate_reduction_percent = staticmethod(percent)
+
+    def validate_show_order(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("Cannot be negative.")
+        return value
 
 
 class ItemServicePriceSerializer(ColumnNameModelSerializer):
@@ -198,11 +203,19 @@ class CustomerInvoiceSerializer(ColumnNameModelSerializer):
 
 class CustomerCollectSerializer(serializers.Serializer):
     customer_id = serializers.IntegerField()
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, validators=[positive])
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"))
+    # discount given with the payment, spread over the invoices after the money (customer_collection.discount_amount)
+    discount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), required=False,
+                                        default=Decimal("0"))
     tran_type = serializers.ChoiceField(choices=PAYMENT_MODES, default="CASH")
     tran_ref = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     invoice_ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
     idempotency_key = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=80)
+
+    def validate(self, attrs):
+        if (attrs.get("amount") or 0) + (attrs.get("discount") or 0) <= 0:
+            raise serializers.ValidationError({"amount": "Enter an amount or a discount."})
+        return attrs
 
 
 class DriverCommissionSerializer(ColumnNameModelSerializer):
@@ -246,6 +259,16 @@ class OrderDetailViewSerializer(OrderListSerializer):
         return None if inv is None else {"invoice_id": inv.invoice_id, "invoice_no": inv.invoice_no,
                                          "invoice_amount": inv.invoice_amount, "balance": inv.balance,
                                          "status": inv.status}
+
+    previous_unpaid = serializers.SerializerMethodField()
+
+    def get_previous_unpaid(self, obj):
+        """The customer's earlier unpaid orders (as on the receipt): {count, total, orders: [...]}."""
+        from .reports.receipt import previous_unpaid
+        prev = previous_unpaid(obj)
+        return {"count": len(prev), "total": sum((o.balance for o in prev), Decimal(0)),
+                "orders": [{"order_id": o.order_id, "order_no": o.order_no, "order_date": o.order_date,
+                            "balance": o.balance} for o in prev]}
     history = OrderHistorySerializer(many=True, read_only=True)
     collections = CollectionSerializer(many=True, read_only=True)
     deliveries = DeliverySerializer(many=True, read_only=True)
@@ -258,11 +281,20 @@ class OrderLineInputSerializer(serializers.Serializer):
 
 
 class PaymentInputSerializer(serializers.Serializer):
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, validators=[positive])
+    # amount received; 0 is allowed when only a discount is given
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"))
+    # discount given with this payment (saved in customer_collection.discount_amount)
+    discount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), required=False,
+                                        default=Decimal("0"))
     # money received; Credit is chosen on the collection screens (PutOnCreditSerializer)
     tran_type = serializers.ChoiceField(choices=PAYMENT_MODES, default="CASH")
     tran_ref = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     idempotency_key = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=100)
+
+    def validate(self, attrs):
+        if (attrs.get("amount") or 0) + (attrs.get("discount") or 0) <= 0:
+            raise serializers.ValidationError({"amount": "Enter an amount or a discount."})
+        return attrs
 
 
 class OrderCreateSerializer(serializers.Serializer):

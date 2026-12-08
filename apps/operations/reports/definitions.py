@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Callable
 
-from django.db.models import Count, Sum
+from django.db.models import Count, F, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -136,8 +136,8 @@ def collection_report(p: Params, st: Styles, width: float) -> list:
             Col("Mode", 15), Col("Reference", 26)]
     if all_branches:
         cols.append(Col("Branch", 24))
-    cols.append(Col("Amount", 22, "r"))
-    rows, total, by_mode = [], ZERO, OrderedDict()
+    cols += [Col("Discount", 18, "r"), Col("Amount", 22, "r")]
+    rows, total, disc, by_mode = [], ZERO, ZERO, OrderedDict()
     for c in qs:
         row = [dmy(c.business_date), timezone.localtime(c.collected_date).strftime("%H:%M") if c.collected_date else "",
                c.receipt_no, c.order.order_no if c.order_id else "-",
@@ -145,21 +145,23 @@ def collection_report(p: Params, st: Styles, width: float) -> list:
                label(c.tran_type), c.tran_ref or "-"]
         if all_branches:
             row.append(c.inst.inst_name if c.inst_id else "-")
-        row.append(amount(c.collected_amount))
+        row += [amount(c.discount_amount) if c.discount_amount else "", amount(c.collected_amount)]
         rows.append(row)
         total += c.collected_amount
+        disc += c.discount_amount
         n, a = by_mode.get(c.tran_type, (0, ZERO))
         by_mode[c.tran_type] = (n + 1, a + c.collected_amount)
     if not rows:
         return []
-    total_row = [f"Total ({plural(len(rows), 'receipt')})"] + [""] * (len(cols) - 2) + [amount(total)]
+    total_row = [f"Total ({plural(len(rows), 'receipt')})"] + [""] * (len(cols) - 3) + [amount(disc), amount(total)]
     mode_rows = [[label(m), str(n), amount(a)] for m, (n, a) in sorted(by_mode.items(), key=lambda x: -x[1][1])]
     return [
         data_table(st, cols, rows, total_row, width),
         P("Collections by payment mode", st.section),
         data_table(st, [Col("Mode", 40), Col("Receipts", 20, "r"), Col("Amount", 30, "r")], mode_rows,
                    ["Total", str(len(rows)), amount(total)], min(width, 110)),
-        Spacer(1, 4), P("Voided receipts are excluded.", st.note),
+        Spacer(1, 4), P("Amount = money received. Discount = given with the payment (not money received). "
+                        "Voided receipts are excluded.", st.note),
     ]
 
 
@@ -433,19 +435,21 @@ def customer_ledger(p: Params, st: Styles, width: float) -> list:
     orders = p.scope(Order.objects.filter(customer_id=customer.customer_id).exclude(status=OrderStatus.CANCELLED))
     colls = p.scope(Collection.objects.filter(active=True, customer_id=customer.customer_id))
     opening = (orders.filter(order_date__lt=p.date_from).aggregate(v=Sum("total_due"))["v"] or ZERO) - \
-        (colls.filter(business_date__lt=p.date_from).aggregate(v=Sum("collected_amount"))["v"] or ZERO)
+        (colls.filter(business_date__lt=p.date_from).aggregate(v=Sum(F("collected_amount") + F("discount_amount")))["v"]
+         or ZERO)
     entries = []
     for o in orders.filter(order_date__range=(p.date_from, p.date_to)):
         entries.append((o.order_date, (0, o.order_id), "Order", o.order_no,
                         f"{plural(o.total_item, 'item')} · {label(o.status)}", o.total_due, ZERO))
     for c in colls.filter(business_date__range=(p.date_from, p.date_to)).select_related("order"):
         details = " · ".join(x for x in [label(c.tran_type), c.tran_ref,
-                                         f"order {c.order.order_no}" if c.order_id else ""] if x)
+                                         f"order {c.order.order_no}" if c.order_id else "",
+                                         f"discount {amount(c.discount_amount)}" if c.discount_amount else ""] if x)
         entries.append((c.business_date, (1, c.collection_id), "Collection", c.receipt_no, details, ZERO,
-                        c.collected_amount))
+                        c.collected_amount + c.discount_amount))
     head = P(f"{customer.customer_name}" + (f" · {customer.mobile}" if customer.mobile else ""), st.section)
     return [head] + _ledger(st, width, opening, entries, "Billed", "Collected",
-                            "Balance = amount due from the customer (orders − collections). Cancelled orders "
+                            "Balance = amount due from the customer (orders − collections and discounts). Cancelled orders "
                             "and voided receipts are excluded.")
 
 

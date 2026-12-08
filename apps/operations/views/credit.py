@@ -91,7 +91,8 @@ class CustomerInvoiceViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.Retr
         d = data.validated_data
         customer = _customer(request, d["customer_id"])
         cols = credit.collect_from_customer(request.user, customer, d["amount"], d["tran_type"], d.get("tran_ref"),
-                                            d.get("invoice_ids") or None, d.get("idempotency_key") or None)
+                                            d.get("invoice_ids") or None, d.get("idempotency_key") or None,
+                                            discount=d.get("discount") or 0)
         ctx = {"request": request}
         invoices = CustomerInvoice.objects.select_related("customer", "order", "inst").filter(
             order_id__in=[c.order_id for c in cols])

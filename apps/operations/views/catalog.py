@@ -82,7 +82,16 @@ class ServiceTypeViewSet(BranchCatalogMixin, ScopedModelViewSet):
     audit_label_field = "service_type_name"
     search_fields = ["service_type_name", "service_local_name"]
     filter_columns = ["active"]
-    ordering_fields = ["service_type_id", "service_type_name"]
+    ordering_fields = ["service_type_id", "service_type_name", "show_order"]
+
+    def perform_create(self, serializer):
+        # new services go after the others unless an order is given
+        if not serializer.validated_data.get("show_order"):
+            tenant_id = resolve_tenant_id(self.request.user, self.request.data.get("tenant_id"))
+            last = ServiceType.objects.filter(tenant_id=tenant_id).order_by("-show_order").values_list(
+                "show_order", flat=True).first() or 0
+            serializer.validated_data["show_order"] = last + 10
+        super().perform_create(serializer)
 
 
 class ItemServicePriceViewSet(ScopedModelViewSet):
@@ -109,8 +118,10 @@ class ItemServicePriceViewSet(ScopedModelViewSet):
             raise ValidationError({"tenant_id": "tenant_id is required."})
         items = list(Item.objects.filter(tenant_id=tenant_id, active=True).order_by("show_order", "item_name").values(
             "item_id", "item_code", "item_name", "local_name", "tax_percent", "show_order", "icon"))
-        services = list(ServiceType.objects.filter(tenant_id=tenant_id, active=True).values(
-            "service_type_id", "service_type_name", "service_local_name", "extra_percent", "reduction_percent"))
+        services = list(ServiceType.objects.filter(tenant_id=tenant_id, active=True).order_by(
+            "show_order", "service_type_name").values(
+            "service_type_id", "service_type_name", "service_local_name", "extra_percent", "reduction_percent",
+            "show_order"))
         rates = {f"{p.item_id}-{p.service_id}": {"price_id": p.price_id, "rate": p.rate, "active": p.active}
                  for p in ItemServicePrice.objects.filter(tenant_id=tenant_id)}
         return Response({"tenant_id": tenant_id, "items": items, "services": services, "rates": rates})

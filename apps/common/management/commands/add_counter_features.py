@@ -7,9 +7,12 @@ Safe to run more than once.
 
 laundary_item            + show_order int NOT NULL DEFAULT 0 (existing items numbered 10, 20, … by name)
                          + icon text NULL                    (an emoji, or a small data:image/… picture)
+service_types            + show_order int NOT NULL DEFAULT 0 (existing services numbered 10, 20, … by name)
 admn_customers           + customer_nature text NOT NULL DEFAULT 'NORMAL'  (NORMAL / HOUSE_DRIVER)
                          + zone text NULL
 customer_booking         + building_no, street, zone text NULL (pickup address = Building, Street, Zone, Landmark)
+customer_collection      + discount_amount numeric(12,2) NOT NULL DEFAULT 0 (discount given with a payment; it
+                         lowers the order balance like the amount collected, but is not money received)
 custom_orders_delivery   + assigned_date date NULL, assigned_time time NULL (when the delivery was given to a driver)
 custom_orders_details    item_name / service_name are no longer written: NOT NULL is dropped
                          (or, with --drop-line-names, the two columns are dropped – names come from the item and
@@ -32,11 +35,13 @@ from apps.common.permissions import CACHE_KEY, SCREENS_KEY
 COLUMNS = [
     ("laundary_item", "show_order", "integer NOT NULL DEFAULT 0"),
     ("laundary_item", "icon", "text NULL"),
+    ("service_types", "show_order", "integer NOT NULL DEFAULT 0"),
     ("admn_customers", "customer_nature", "text NOT NULL DEFAULT 'NORMAL'"),
     ("admn_customers", "zone", "text NULL"),
     ("customer_booking", "building_no", "text NULL"),
     ("customer_booking", "street", "text NULL"),
     ("customer_booking", "zone", "text NULL"),
+    ("customer_collection", "discount_amount", "numeric(12,2) NOT NULL DEFAULT 0"),
     ("custom_orders_delivery", "assigned_date", "date NULL"),
     ("custom_orders_delivery", "assigned_time", "time NULL"),
 ]
@@ -104,6 +109,9 @@ class Command(BaseCommand):
             cur.execute("SELECT 1 FROM information_schema.columns WHERE table_name='laundary_item' "
                         "AND column_name='show_order'")
             numbering = cur.fetchone() is None
+            cur.execute("SELECT 1 FROM information_schema.columns WHERE table_name='service_types' "
+                        "AND column_name='show_order'")
+            numbering_services = cur.fetchone() is None
             for table, column, ddl in COLUMNS:
                 cur.execute(f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{column}" {ddl}')
                 self.stdout.write(f"Column {table}.{column} ready")
@@ -120,6 +128,12 @@ class Command(BaseCommand):
                                  SELECT item_id, row_number() OVER (PARTITION BY tenant_id ORDER BY item_name) rn
                                  FROM laundary_item) n WHERE n.item_id = i.item_id""")
                 self.stdout.write("Existing items numbered by name (show_order 10, 20, …)")
+            if numbering_services:
+                cur.execute("""UPDATE service_types s SET show_order = n.rn * 10 FROM (
+                                 SELECT service_type_id, row_number() OVER (PARTITION BY tenant_id
+                                                                            ORDER BY service_type_name) rn
+                                 FROM service_types) n WHERE n.service_type_id = s.service_type_id""")
+                self.stdout.write("Existing service types numbered by name (show_order 10, 20, …)")
 
             for column in ("item_name", "service_name"):
                 cur.execute("SELECT 1 FROM information_schema.columns WHERE table_name='custom_orders_details' "

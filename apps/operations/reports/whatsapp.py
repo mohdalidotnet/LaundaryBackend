@@ -16,6 +16,7 @@ from django.utils import timezone
 from apps.administration.models import Tenant, TenantSettings
 
 from .pdf import amount, qty
+from .receipt import previous_unpaid
 
 
 def whatsapp_number(raw: str | None) -> str | None:
@@ -78,6 +79,20 @@ def _services(order):
     return ", ".join(sorted({d.service_type.service_type_name for d in order.details.all() if d.service_type}))
 
 
+def _previous(order, current_balance, cur):
+    prev = previous_unpaid(order)
+    if not prev:
+        return []
+    total = sum((o.balance for o in prev), Decimal(0))
+    out = ["", "*Previous unpaid orders*"]
+    out += [f"{o.order_no} ({o.order_date.strftime('%d/%m/%Y')}): {amount(o.balance)}" for o in prev[:8]]
+    if len(prev) > 8:
+        out.append(f"{len(prev) - 8} more orders: {amount(sum((o.balance for o in prev[8:]), Decimal(0)))}")
+    out += [f"Previous balance: {amount(total)}",
+            f"*TOTAL OUTSTANDING: {cur} {amount(max(current_balance, Decimal(0)) + total)}*"]
+    return out
+
+
 def order_message(order) -> str:
     cur = _currency(order.tenant_id)
     created = timezone.localtime(order.created_at) if order.created_at else None
@@ -98,11 +113,16 @@ def order_message(order) -> str:
     if order.tax_amount:
         out.append(f"Tax: {amount(order.tax_amount)}")
     out.append(f"*TOTAL: {cur} {amount(order.total_due)}*")
+    discount = sum((c.discount_amount for c in order.collections.all() if c.active), Decimal(0))
+    if discount > 0:
+        out.append(f"Discount: {amount(discount)}")
     if order.advance and order.advance > 0:
         out.append(f"Advance paid: {amount(order.advance)}")
     out.append(f"*{'BALANCE DUE' if order.balance > 0 else 'BALANCE'}: {cur} {amount(order.balance)}*")
     if order.status == "CANCELLED":
         out.append("*** CANCELLED ***")
+    else:
+        out += _previous(order, order.balance, cur)
     out += ["", "Thank you for your co-operation!", "Please bring this receipt when collecting your clothes."]
     return "\n".join(out)
 
@@ -112,9 +132,12 @@ def payment_message(collection) -> str:
     cur = _currency(order.tenant_id)
     paid_at = timezone.localtime(collection.collected_date) if collection.collected_date else None
     active = [c for c in order.collections.all() if c.active]
-    before = sum((c.collected_amount for c in active if c.collection_id < collection.collection_id), Decimal(0))
+    earlier = [c for c in active if c.collection_id < collection.collection_id]
+    before = sum((c.collected_amount for c in earlier), Decimal(0))
+    disc_before = sum((c.discount_amount for c in earlier), Decimal(0))
     paid_to_date = before + (collection.collected_amount if collection.active else 0)
-    balance = order.total_due - paid_to_date
+    disc_to_date = disc_before + (collection.discount_amount if collection.active else 0)
+    balance = order.total_due - paid_to_date - disc_to_date
 
     out = _shop(order) + ["", "*INVOICE RECEIPT*", f"Receipt No: {collection.receipt_no}",
                           f"Date: {paid_at.strftime('%d/%m/%Y %H:%M') if paid_at else collection.business_date.strftime('%d/%m/%Y')}",
@@ -128,15 +151,23 @@ def payment_message(collection) -> str:
     out += ["", "*Order details*"]
     if _services(order):
         out.append(f"Service: {_services(order)}")
-    out += _items(order, cur) + ["", f"*AMOUNT RECEIVED: {cur} {amount(collection.collected_amount)}*",
-                                  f"Order total: {amount(order.total_due)}"]
+    out += _items(order, cur) + ["", f"*AMOUNT RECEIVED: {cur} {amount(collection.collected_amount)}*"]
+    if collection.discount_amount:
+        out.append(f"*DISCOUNT: {cur} {amount(collection.discount_amount)}*")
+    out.append(f"Order total: {amount(order.total_due)}")
     if before > 0:
         out.append(f"Paid earlier: {amount(before)}")
+    if disc_before > 0:
+        out.append(f"Discount earlier: {amount(disc_before)}")
+    if disc_to_date > 0 and disc_to_date != collection.discount_amount:
+        out.append(f"Discount to date: {amount(disc_to_date)}")
     out += [f"Paid to date: {amount(paid_to_date)}",
             f"*{'BALANCE DUE' if balance > 0 else 'BALANCE'}: {cur} {amount(balance)}*",
             "Fully paid" if balance <= 0 else "Partly paid"]
     if not collection.active:
         out.append("*** VOID ***")
+    elif order.status != "CANCELLED":
+        out += _previous(order, balance, cur)
     out += ["", "Thank you for your co-operation!", "Please keep this receipt as proof of payment."]
     return "\n".join(out)
 
