@@ -34,7 +34,10 @@ ZEBRA = colors.HexColor("#f8fafc")
 HEAD_BG = colors.HexColor("#eef2ff")
 
 # Unicode fonts that contain Arabic glyphs (first one found wins); override with REPORT_FONT / REPORT_FONT_BOLD.
+# The font shipped in assets/fonts comes first: servers such as Vercel have no system fonts at all, and without
+# an Arabic font the PDFs fall back to Helvetica, which cannot draw Arabic.
 FONT_CANDIDATES = [
+    (str(ASSETS / "fonts" / "DejaVuSans.ttf"), str(ASSETS / "fonts" / "DejaVuSans-Bold.ttf")),
     ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
     ("C:/Windows/Fonts/tahoma.ttf", "C:/Windows/Fonts/tahomabd.ttf"),
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),

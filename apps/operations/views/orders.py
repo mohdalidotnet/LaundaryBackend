@@ -14,6 +14,7 @@ from apps.customers.models import Booking, Customer
 from .. import serializers as s
 from ..models import Collection, Delivery, Driver, Order, Vehicle
 from ..reports.receipt import render_payment_receipt, render_receipt
+from ..reports import whatsapp
 from ..services import credit as credit_svc
 from ..services import orders as svc
 
@@ -48,11 +49,11 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
     date_range_columns = ["order_date", "delivery_on"]
     ordering_fields = ["order_id", "order_date", "total_due", "balance", "status", "delivery_on"]
     screen_actions = {"set_status": "edit", "collect": "add", "update_items": "edit", "board": "view",
-                      "receipt": "view", "bulk_status": "edit", "credit": "add"}
+                      "receipt": "view", "whatsapp": "view", "bulk_status": "edit", "credit": "add"}
 
     def get_queryset(self):
         qs = super().get_queryset()
-        if self.action in ("retrieve", "receipt"):
+        if self.action in ("retrieve", "receipt", "whatsapp"):
             qs = qs.prefetch_related("details__item", "details__service_type", "history",
                                      Prefetch("collections", queryset=Collection.objects.select_related("customer", "inst")),
                                      Prefetch("deliveries", queryset=Delivery.objects.select_related(
@@ -169,6 +170,13 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
         resp["Cache-Control"] = "no-store"
         return resp
 
+    @extend_schema(responses=OpenApiTypes.OBJECT)
+    @action(detail=True, methods=["get"])
+    def whatsapp(self, request, pk=None):
+        """Send on WhatsApp: the order receipt as text, with a wa.me link to the customer's WhatsApp number."""
+        order = self.get_object()
+        return Response(whatsapp.share(order.customer, whatsapp.order_message(order)))
+
     @action(detail=False, methods=["get"])
     def board(self, request):
         """Open orders grouped by status (kanban board)."""
@@ -186,6 +194,7 @@ class CollectionViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveM
     serializer_class = s.CollectionSerializer
     screen_path = "/collections"
     customer_field = "customer_id"
+    screen_actions = {"receipt": "view", "whatsapp": "view"}
     search_fields = ["receipt_no", "order__order_no", "customer__customer_name", "tran_ref"]
     filter_columns = ["tran_type", "order_id", "customer_id", "active"]
     date_range_columns = ["business_date"]
@@ -234,6 +243,15 @@ class CollectionViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveM
         resp["Content-Disposition"] = f'{disposition}; filename="invoice_receipt_{col.receipt_no}.pdf"'
         resp["Cache-Control"] = "no-store"
         return resp
+
+    @extend_schema(responses=OpenApiTypes.OBJECT)
+    @action(detail=True, methods=["get"])
+    def whatsapp(self, request, pk=None):
+        """Send on WhatsApp: the invoice receipt as text, with a wa.me link to the customer's WhatsApp number."""
+        col = self.get_object()
+        col.order = Order.objects.select_related("customer", "inst").prefetch_related(
+            "collections", "details__item", "details__service_type").get(pk=col.order_id)
+        return Response(whatsapp.share(col.order.customer, whatsapp.payment_message(col)))
 
 
 class DeliveryViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):

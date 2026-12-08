@@ -127,6 +127,8 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = env("TIME_ZONE", "Asia/Qatar")
+# "Send on WhatsApp": country code put in front of customer numbers saved without one (974 = Qatar)
+WHATSAPP_COUNTRY_CODE = env("WHATSAPP_COUNTRY_CODE", "974")
 USE_I18N = True
 USE_TZ = True
 
