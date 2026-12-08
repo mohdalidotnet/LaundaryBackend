@@ -84,13 +84,7 @@ def _previous(order, current_balance, cur):
     if not prev:
         return []
     total = sum((o.balance for o in prev), Decimal(0))
-    out = ["", "*Previous unpaid orders*"]
-    out += [f"{o.order_no} ({o.order_date.strftime('%d/%m/%Y')}): {amount(o.balance)}" for o in prev[:8]]
-    if len(prev) > 8:
-        out.append(f"{len(prev) - 8} more orders: {amount(sum((o.balance for o in prev[8:]), Decimal(0)))}")
-    out += [f"Previous balance: {amount(total)}",
-            f"*TOTAL OUTSTANDING: {cur} {amount(max(current_balance, Decimal(0)) + total)}*"]
-    return out
+    return [f"*Previous balance: {cur} {amount(total)}*"]
 
 
 def order_message(order) -> str:

@@ -31,6 +31,15 @@ class BranchCatalogMixin:
         return qs
 
 
+def next_item_code(tenant_id) -> str:
+    """Next free item code of a tenant: highest numeric code + 1 (codes such as SHIRT are skipped)."""
+    codes = set(Item.objects.filter(tenant_id=tenant_id).values_list("item_code", flat=True))
+    n = max((int(c) for c in codes if c and c.isdigit()), default=100) + 1
+    while str(n) in codes:
+        n += 1
+    return str(n)
+
+
 class ItemViewSet(BranchCatalogMixin, ScopedModelViewSet):
     queryset = Item.objects.all()
     serializer_class = s.ItemSerializer
@@ -43,12 +52,15 @@ class ItemViewSet(BranchCatalogMixin, ScopedModelViewSet):
     screen_actions = {"local_names": "view", "fill_local_names": "edit"}
 
     def perform_create(self, serializer):
+        tenant_id = resolve_tenant_id(self.request.user, self.request.data.get("tenant_id"))
         # new items go to the end of the sale screen unless an order is given
         if not serializer.validated_data.get("show_order"):
-            tenant_id = resolve_tenant_id(self.request.user, self.request.data.get("tenant_id"))
             last = Item.objects.filter(tenant_id=tenant_id).order_by("-show_order").values_list(
                 "show_order", flat=True).first() or 0
             serializer.validated_data["show_order"] = last + 10
+        # no item code entered: the next number after the tenant's highest numeric code
+        if not serializer.validated_data.get("item_code"):
+            serializer.validated_data["item_code"] = next_item_code(tenant_id)
         super().perform_create(serializer)
 
     @extend_schema(request=s.LocalNameSerializer, responses=dict)

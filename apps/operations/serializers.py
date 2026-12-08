@@ -38,9 +38,15 @@ class ItemSerializer(ColumnNameModelSerializer):
         model = Item
         fields = "__all__"
         validators = []  # (tenant_id, item_code) uniqueness checked below – tenant_id is server-managed
+        # empty item_code on a new item = numbered automatically (ItemViewSet.perform_create)
+        extra_kwargs = {"item_code": {"required": False, "allow_blank": True}}
 
     def validate_item_code(self, value):
-        value = value.strip().upper()
+        value = (value or "").strip().upper()
+        if not value:
+            if self.instance:
+                raise serializers.ValidationError("Item code cannot be empty.")
+            return value
         tenant = self._scope()[1]
         qs = Item.objects.filter(tenant_id=tenant, item_code=value)
         if self.instance:

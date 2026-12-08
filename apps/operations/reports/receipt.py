@@ -3,8 +3,8 @@
 One continuous page, 80 mm wide and exactly as tall as the content, black only.
 Header (always printed): logo, tenant, branch, address / phone / tax lines.
 Footer (always printed): thank-you note ("Thank you for your co-operation!"), collection reminder, printed by / printed on.
-Below the total: advance paid (with payment modes) and the balance, then the customer's previous unpaid orders
-(previous balance) and the total outstanding.
+Below the total: advance paid (with payment modes) and the balance, then the customer's previous balance (the total
+still unpaid on their earlier orders).
 """
 from __future__ import annotations
 
@@ -181,9 +181,6 @@ def _payments(order, st):
     return out
 
 
-PREVIOUS_LIMIT = 8  # previous unpaid orders listed one by one; the rest are summed in one line
-
-
 def previous_unpaid(order):
     """The customer's earlier orders (before this one) that are not fully paid, oldest first. Cancelled orders are
     left out. Orders put on credit count too: their balance stays on the order until it is collected."""
@@ -194,18 +191,12 @@ def previous_unpaid(order):
 
 
 def _previous(order, current_balance, st):
-    """Previous balance block: the earlier unpaid orders, their total and the total outstanding."""
+    """Previous balance: one line with the total still unpaid on the customer's earlier orders (no order list)."""
     prev = previous_unpaid(order)
     if not prev:
         return []
     total = sum((o.balance for o in prev), Decimal(0))
-    rows = [(f"{o.order_no}  {o.order_date.strftime('%d/%m/%Y')}", amount(o.balance), None) for o in prev[:PREVIOUS_LIMIT]]
-    if len(prev) > PREVIOUS_LIMIT:
-        rest = prev[PREVIOUS_LIMIT:]
-        rows.append((f"{len(rest)} more orders", amount(sum((o.balance for o in rest), Decimal(0))), None))
-    rows += [(f"Previous balance ({len(prev)} order{'s' if len(prev) != 1 else ''})", amount(total), "bold"),
-             ("TOTAL OUTSTANDING", amount(max(current_balance, Decimal(0)) + total), "big")]
-    return [_rule(before=4, after=2), _p("Previous unpaid orders", st["center_b"]), Spacer(1, 2), _totals(rows, st)]
+    return [Spacer(1, 3), _totals([("Previous balance", amount(total), "bold")], st)]
 
 
 def _footer(printed_by, printed_at, st, note="Please bring this receipt when collecting your clothes."):
