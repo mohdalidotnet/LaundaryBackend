@@ -1,4 +1,4 @@
-from django.db.models import Prefetch
+from django.db.models import Count, Prefetch, Sum
 from django.http import HttpResponse
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
@@ -49,7 +49,8 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
     date_range_columns = ["order_date", "delivery_on"]
     ordering_fields = ["order_id", "order_date", "total_due", "balance", "status", "delivery_on"]
     screen_actions = {"set_status": "edit", "collect": "add", "update_items": "edit", "board": "view",
-                      "receipt": "view", "whatsapp": "view", "bulk_status": "edit", "credit": "add"}
+                      "receipt": "view", "whatsapp": "view", "bulk_status": "edit", "credit": "add",
+                      "previous_balance": "view"}
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -176,6 +177,22 @@ class OrderViewSet(ScopedReadMixin, mixins.ListModelMixin, mixins.RetrieveModelM
         """Send on WhatsApp: the order receipt as text, with a wa.me link to the customer's WhatsApp number."""
         order = self.get_object()
         return Response(whatsapp.share(order.customer, whatsapp.order_message(order)))
+
+    @extend_schema(responses=OpenApiTypes.OBJECT, parameters=[OpenApiParameter("customer_id", int, required=True)])
+    @action(detail=False, methods=["get"], url_path="previous-balance")
+    def previous_balance(self, request):
+        """What the customer still owes on earlier orders (not cancelled, balance above zero), shown on the new sale
+        screen once the customer is chosen. The same figure the receipts print as Previous balance."""
+        try:
+            customer_id = int(request.query_params.get("customer_id") or 0)
+        except ValueError:
+            customer_id = 0
+        if not customer_id:
+            raise BusinessRuleError("customer_id is required.")
+        customer = self._get_scoped(Customer, customer_id)
+        agg = (Order.objects.filter(customer_id=customer.customer_id, balance__gt=0).exclude(status="CANCELLED")
+               .aggregate(n=Count("order_id"), total=Sum("balance")))
+        return Response({"customer_id": customer.customer_id, "count": agg["n"] or 0, "total": agg["total"] or 0})
 
     @action(detail=False, methods=["get"])
     def board(self, request):

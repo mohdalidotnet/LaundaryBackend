@@ -48,6 +48,20 @@ def _range(request, default_days=30):
     return date_from, date_to
 
 
+TODAY_MODES = ["CASH", "CARD", "FARWAN", "CHEQUE"]
+
+
+def _modes_today(qs):
+    """Collections by mode today: always Cash, Card, Farwan and Cheque (zero when none), then the discount given."""
+    got = {r["tran_type"]: r for r in qs.filter(tran_type__in=TODAY_MODES).values("tran_type")
+           .annotate(amount=Sum("collected_amount"), n=Count("collection_id"))}
+    rows = [{"tran_type": m, "amount": (got.get(m) or {}).get("amount") or 0, "n": (got.get(m) or {}).get("n") or 0}
+            for m in TODAY_MODES]
+    disc = qs.filter(discount_amount__gt=0).aggregate(amount=Sum("discount_amount"), n=Count("collection_id"))
+    rows.append({"tran_type": "DISCOUNT", "amount": disc["amount"] or 0, "n": disc["n"] or 0})
+    return rows
+
+
 class DashboardView(APIView):
     screen_path = "/dashboard"
 
@@ -103,6 +117,7 @@ class DashboardView(APIView):
             "payment_mix": list(collections.filter(business_date__gte=week_start).values("tran_type")
                                 .annotate(amount=Sum("collected_amount"), n=Count("collection_id"))
                                 .order_by("-amount")),
+            "collections_today": _modes_today(collections.filter(business_date=today)),
             "recent_orders": [{"order_id": o.order_id, "order_no": o.order_no, "customer_name": o.customer.customer_name,
                                "order_date": o.order_date, "status": o.status, "payment_status": o.payment_status,
                                "total_due": o.total_due, "balance": o.balance} for o in recent],
