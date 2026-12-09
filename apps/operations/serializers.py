@@ -122,6 +122,11 @@ class ItemServicePriceSerializer(ColumnNameModelSerializer):
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
             raise serializers.ValidationError("A rate for this item and service already exists.")
+        rate = attrs.get("rate", getattr(self.instance, "rate", None))
+        active = attrs.get("active", getattr(self.instance, "active", True))
+        if active and rate is not None and rate <= 0 and item is not None and not item.dynamic_price:
+            raise serializers.ValidationError({"rate": "The rate must be more than 0. Rate 0 is allowed only for "
+                                                       "items marked Dynamic price."})
         return attrs
 
 
@@ -284,6 +289,9 @@ class OrderLineInputSerializer(serializers.Serializer):
     item_id = serializers.IntegerField()
     service_type_id = serializers.IntegerField()
     nos = serializers.DecimalField(max_digits=10, decimal_places=3, validators=[positive])
+    # rate typed at the counter: used only for items marked Dynamic price (others always take the price list rate)
+    rate = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True,
+                                    validators=[non_negative])
 
 
 class PaymentInputSerializer(serializers.Serializer):

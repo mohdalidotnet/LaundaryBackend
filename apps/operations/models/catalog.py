@@ -14,6 +14,8 @@ class Item(models.Model):
     # (an emoji, or a data:image/… picture of at most a few KB)
     show_order = models.IntegerField(default=0)
     icon = models.TextField(blank=True, null=True)
+    # dynamic price: the price list rate may be 0, and the counter types the rate on the sale
+    dynamic_price = models.BooleanField(default=False)
 
     class Meta:
         managed = False

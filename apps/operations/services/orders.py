@@ -51,6 +51,12 @@ def _build_lines(tenant_id, items):
         rate = prices.get((item.item_id, service.service_type_id))
         if rate is None:
             raise BusinessRuleError(f"No price configured for {item.item_name} / {service.service_type_name}.")
+        if item.dynamic_price:
+            # dynamic price: the rate typed on the sale (the price list rate is only the starting value)
+            if row.get("rate") is not None:
+                rate = row["rate"]
+            if rate <= 0:
+                raise BusinessRuleError(f"Enter the rate for {item.item_name} (dynamic price).")
         amounts = price_line(row["nos"], rate, service.extra_percent, service.reduction_percent, item.tax_percent)
         lines.append({"item": item, "service": service, "nos": row["nos"], "unit_price": rate, "amounts": amounts})
     return lines

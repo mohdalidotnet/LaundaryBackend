@@ -129,7 +129,7 @@ class ItemServicePriceViewSet(ScopedModelViewSet):
         if not tenant_id:
             raise ValidationError({"tenant_id": "tenant_id is required."})
         items = list(Item.objects.filter(tenant_id=tenant_id, active=True).order_by("show_order", "item_name").values(
-            "item_id", "item_code", "item_name", "local_name", "tax_percent", "show_order", "icon"))
+            "item_id", "item_code", "item_name", "local_name", "tax_percent", "show_order", "icon", "dynamic_price"))
         services = list(ServiceType.objects.filter(tenant_id=tenant_id, active=True).order_by(
             "show_order", "service_type_name").values(
             "service_type_id", "service_type_name", "service_local_name", "extra_percent", "reduction_percent",
@@ -154,6 +154,9 @@ class ItemServicePriceViewSet(ScopedModelViewSet):
             service = ServiceType.objects.filter(pk=row["service_id"], tenant_id=tenant_id).first()
             if not item or not service:
                 raise ValidationError({"item_id": f"Unknown item/service {row['item_id']}-{row['service_id']}."})
+            if row["active"] and row["rate"] <= 0 and not item.dynamic_price:
+                raise ValidationError({"rate": f"{item.item_name} / {service.service_type_name}: the rate must be more than "
+                                               f"0. Rate 0 is allowed only for items marked Dynamic price."})
             obj, _ = ItemServicePrice.objects.update_or_create(
                 tenant_id=tenant_id, item=item, service=service,
                 defaults={"rate": row["rate"], "active": row["active"]})
