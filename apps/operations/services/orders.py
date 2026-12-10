@@ -51,6 +51,8 @@ def _build_lines(tenant_id, items):
         rate = prices.get((item.item_id, service.service_type_id))
         if rate is None:
             raise BusinessRuleError(f"No price configured for {item.item_name} / {service.service_type_name}.")
+        if not item.dynamic_sized and row["nos"] != int(row["nos"]):
+            raise BusinessRuleError(f"Quantity of {item.item_name} must be a whole number.")
         if item.dynamic_price:
             # dynamic price: the rate typed on the sale (the price list rate is only the starting value)
             if row.get("rate") is not None:

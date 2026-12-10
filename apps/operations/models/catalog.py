@@ -16,6 +16,8 @@ class Item(models.Model):
     icon = models.TextField(blank=True, null=True)
     # dynamic price: the price list rate may be 0, and the counter types the rate on the sale
     dynamic_price = models.BooleanField(default=False)
+    # dynamic sized: the quantity on the sale may have decimals (e.g. 1.5 m of carpet); otherwise whole numbers only
+    dynamic_sized = models.BooleanField(default=False)
 
     class Meta:
         managed = False

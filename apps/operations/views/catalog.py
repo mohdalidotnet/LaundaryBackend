@@ -129,7 +129,7 @@ class ItemServicePriceViewSet(ScopedModelViewSet):
         if not tenant_id:
             raise ValidationError({"tenant_id": "tenant_id is required."})
         items = list(Item.objects.filter(tenant_id=tenant_id, active=True).order_by("show_order", "item_name").values(
-            "item_id", "item_code", "item_name", "local_name", "tax_percent", "show_order", "icon", "dynamic_price"))
+            "item_id", "item_code", "item_name", "local_name", "tax_percent", "show_order", "icon", "dynamic_price", "dynamic_sized"))
         services = list(ServiceType.objects.filter(tenant_id=tenant_id, active=True).order_by(
             "show_order", "service_type_name").values(
             "service_type_id", "service_type_name", "service_local_name", "extra_percent", "reduction_percent",

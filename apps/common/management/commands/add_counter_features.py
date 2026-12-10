@@ -8,6 +8,7 @@ Safe to run more than once.
 laundary_item            + show_order int NOT NULL DEFAULT 0 (existing items numbered 10, 20, … by name)
                          + icon text NULL                    (an emoji, or a small data:image/… picture)
                          + dynamic_price boolean NOT NULL DEFAULT false (rate typed on the sale; price list may be 0)
+                         + dynamic_sized boolean NOT NULL DEFAULT false (quantity on the sale may have decimals)
 service_types            + show_order int NOT NULL DEFAULT 0 (existing services numbered 10, 20, … by name)
 admn_customers           + customer_nature text NOT NULL DEFAULT 'NORMAL'  (NORMAL / HOUSE_DRIVER)
                          + zone text NULL
@@ -37,6 +38,7 @@ COLUMNS = [
     ("laundary_item", "show_order", "integer NOT NULL DEFAULT 0"),
     ("laundary_item", "icon", "text NULL"),
     ("laundary_item", "dynamic_price", "boolean NOT NULL DEFAULT false"),
+    ("laundary_item", "dynamic_sized", "boolean NOT NULL DEFAULT false"),
     ("service_types", "show_order", "integer NOT NULL DEFAULT 0"),
     ("admn_customers", "customer_nature", "text NOT NULL DEFAULT 'NORMAL'"),
     ("admn_customers", "zone", "text NULL"),
