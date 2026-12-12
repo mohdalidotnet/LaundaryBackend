@@ -9,7 +9,7 @@ or a terminal variable) overrides it for that run only.
 """
 import os
 
-DJANGO_ENV = "production"  # <-- "development" or "production"
+DJANGO_ENV = "development"  # <-- "development" or "production"
 
 
 _SETTINGS = {

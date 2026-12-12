@@ -13,7 +13,7 @@ from apps.common.constants import CREDIT, DeliveryStatus, OrderStatus, PaymentSt
 from apps.common.exceptions import BusinessRuleError
 
 from ..models import (
-    Collection, Delivery, DeliveryStatusHistory, Item, ItemServicePrice, Order, OrderDetail, OrderStatusHistory,
+    Collection, CustomerInvoice, Delivery, DeliveryStatusHistory, Item, ItemServicePrice, Order, OrderDetail, OrderStatusHistory,
     ServiceType,
 )
 from . import credit, numbering
@@ -283,6 +283,8 @@ def save_delivery(user, order, *, driver=None, vehicle=None, delivery_status=Del
     order = Order.objects.select_for_update().get(pk=order.pk)
     if order.status not in (OrderStatus.READY_TO_DELIVER, OrderStatus.PAYMENTS_DONE):
         raise BusinessRuleError("Only orders that are ready or paid can be delivered.")
+    if delivery_status == DeliveryStatus.DELIVERED:
+        ensure_collected(order)
     for ref in (driver, vehicle):
         if ref is not None and ref.tenant_id != order.tenant_id:
             raise BusinessRuleError("Driver/vehicle belongs to another tenant.")
@@ -310,7 +312,20 @@ def save_delivery(user, order, *, driver=None, vehicle=None, delivery_status=Del
     return delivery
 
 
+def ensure_collected(order):
+    """An order is delivered only once its balance is collected: paid in full (Cash, Card, Farwan, Cheque, with
+    any discount) or put on the customer's account with mode Credit (an active credit invoice)."""
+    if order.balance <= 0:
+        return
+    if CustomerInvoice.objects.filter(order_id=order.pk, active=True).exists():
+        return
+    raise BusinessRuleError(
+        f"Collect the balance of {order.balance} before delivering {order.order_no}: "
+        "choose a mode (Cash, Card, Farwan, Cheque or Credit).")
+
+
 def _mark_delivered(user, order):
+    ensure_collected(order)
     order.status = OrderStatus.DELIVERED
     order.updated_by, order.updated_at = user.user_id, timezone.now()
     order.save(update_fields=["status", "updated_by", "updated_at"])

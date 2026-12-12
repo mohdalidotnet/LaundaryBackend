@@ -40,3 +40,33 @@ class StatusFlowTests(SimpleTestCase):
     def test_positions(self):
         self.assertLess(OrderStatus.position("RECEIVED"), OrderStatus.position("WASHING"))
         self.assertLess(OrderStatus.position("READY_TO_DELIVER"), OrderStatus.position("PAYMENTS_DONE"))
+
+
+class DeliveryNeedsCollectionTests(SimpleTestCase):
+    """An order is delivered only after its balance is collected (Cash/Card/Farwan/Cheque) or put on Credit."""
+
+    def _order(self, balance):
+        from types import SimpleNamespace
+        return SimpleNamespace(pk=1, balance=Decimal(balance), order_no="ORD00001")
+
+    def _check(self, balance, on_credit):
+        from unittest import mock
+
+        from apps.common.exceptions import BusinessRuleError
+        from apps.operations.services import orders
+        with mock.patch.object(orders.CustomerInvoice, "objects") as inv:
+            inv.filter.return_value.exists.return_value = on_credit
+            try:
+                orders.ensure_collected(self._order(balance))
+                return True
+            except BusinessRuleError:
+                return False
+
+    def test_paid_order_can_be_delivered(self):
+        self.assertTrue(self._check("0.00", on_credit=False))
+
+    def test_unpaid_order_is_blocked(self):
+        self.assertFalse(self._check("12.50", on_credit=False))
+
+    def test_order_put_on_credit_can_be_delivered(self):
+        self.assertTrue(self._check("12.50", on_credit=True))
