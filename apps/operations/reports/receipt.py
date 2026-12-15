@@ -3,6 +3,7 @@
 One continuous page, 80 mm wide and exactly as tall as the content, black only.
 Header (always printed): logo, tenant, branch, address / phone / tax lines.
 Footer (always printed): thank-you note ("Thank you for your co-operation!"), collection reminder, printed by / printed on.
+Below the footer: a QR code of the branch's map location (latitude / longitude), when the branch has one.
 Below the total: advance paid (with payment modes) and the balance, then the customer's previous balance (the total
 still unpaid on their earlier orders).
 """
@@ -13,6 +14,8 @@ from decimal import Decimal
 from xml.sax.saxutils import escape
 
 from django.utils import timezone
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle
@@ -210,6 +213,32 @@ def _footer(printed_by, printed_at, st, note="Please bring this receipt when col
     ]
 
 
+QR_SIZE = 26 * mm  # big enough for a phone camera on thermal paper
+
+
+def location_url(branch):
+    """Google Maps link to the branch's map pin, or None when the branch has no latitude / longitude."""
+    lat, lng = getattr(branch, "latitude", None), getattr(branch, "longitude", None)
+    if lat is None or lng is None or (lat == 0 and lng == 0):
+        return None
+    return f"https://www.google.com/maps/search/?api=1&query={float(lat):.7f},{float(lng):.7f}"
+
+
+def _location_qr(branch, st):
+    """QR code of the branch location, printed at the bottom of the receipt."""
+    url = location_url(branch)
+    if not url:
+        return []
+    widget = QrCodeWidget(url, barLevel="M")
+    widget.barFillColor = widget.barStrokeColor = BLACK
+    x0, y0, x1, y1 = widget.getBounds()
+    w, h = x1 - x0, y1 - y0
+    drawing = Drawing(QR_SIZE, QR_SIZE, transform=[QR_SIZE / w, 0, 0, QR_SIZE / h, 0, 0])
+    drawing.add(widget)
+    drawing.hAlign = "CENTER"
+    return [_rule(before=4, after=3), _p("Scan for our location", st["center_b"]), Spacer(1, 2), drawing]
+
+
 def render_receipt(order, printed_by: str) -> bytes:
     st = _styles()
     tenant = Tenant.objects.filter(pk=order.tenant_id).first()
@@ -237,6 +266,7 @@ def render_receipt(order, printed_by: str) -> bytes:
     else:
         story += _previous(order, order.balance, st)
     story += _footer(printed_by, now.strftime("%d/%m/%Y %H:%M"), st)
+    story += _location_qr(order.inst, st)
     return _build(story, f"Receipt {order.order_no}", tenant)
 
 
@@ -321,4 +351,5 @@ def render_payment_receipt(collection, printed_by: str) -> bytes:
         story += _previous(order, balance, st)
     story += _footer(printed_by, now.strftime("%d/%m/%Y %H:%M"), st,
                      note="Please keep this receipt as proof of payment.")
+    story += _location_qr(order.inst, st)
     return _build(story, f"Invoice receipt {collection.receipt_no}", tenant)

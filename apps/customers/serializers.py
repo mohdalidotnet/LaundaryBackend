@@ -1,9 +1,29 @@
+from django.db.models import F, Func, TextField, Value
 from rest_framework import serializers
 
 from apps.common.constants import BookingStatus, CustomerNature
 from apps.common.serializers import ColumnNameModelSerializer
 
 from .models import Booking, BookingStatusHistory, Customer
+
+
+def phone_digits(value):
+    """A phone number as digits only, so '+965 5555-1234' and '96555551234' count as the same number."""
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def find_duplicate(tenant_id, field, value, exclude_id=None):
+    """Another customer of the tenant (active or not) with the same mobile / WhatsApp number, or None."""
+    digits = phone_digits(value)
+    if not digits:
+        return None
+    qs = Customer.objects.filter(tenant_id=tenant_id).annotate(
+        phone_digits_=Func(F(field), Value(r"\D"), Value(""), Value("g"), function="regexp_replace",
+                            output_field=TextField())
+    ).filter(phone_digits_=digits)
+    if exclude_id:
+        qs = qs.exclude(pk=exclude_id)
+    return qs.only("customer_id", "customer_name", "active").order_by("customer_id").first()
 
 
 class CustomerSerializer(ColumnNameModelSerializer):
@@ -20,6 +40,30 @@ class CustomerSerializer(ColumnNameModelSerializer):
         if not digits.isdigit() or not 7 <= len(digits) <= 15:
             raise serializers.ValidationError("Enter a valid mobile number (7-15 digits).")
         return value
+
+    def validate_whatsapp_no(self, value):
+        value = (value or "").strip()
+        if not value:
+            return None
+        digits = value.lstrip("+").replace(" ", "")
+        if not digits.isdigit() or not 7 <= len(digits) <= 15:
+            raise serializers.ValidationError("Enter a valid WhatsApp number (7-15 digits).")
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        _, tenant = self._scope()
+        errors = {}
+        for field, label in (("mobile", "mobile"), ("whatsapp_no", "WhatsApp")):
+            if field not in attrs or not attrs[field]:
+                continue
+            other = find_duplicate(tenant, field, attrs[field], exclude_id=getattr(self.instance, "pk", None))
+            if other:
+                errors[field] = (f"This {label} number is already registered to {other.customer_name} "
+                                 f"(customer #{other.customer_id}{', inactive' if not other.active else ''}).")
+        if errors:
+            raise serializers.ValidationError(errors)
+        return attrs
 
     def validate_customer_nature(self, value):
         value = (value or CustomerNature.NORMAL).strip().upper().replace("-", "_").replace(" ", "_")
