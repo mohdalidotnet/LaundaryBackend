@@ -239,6 +239,11 @@ def _location_qr(branch, st):
     return [_rule(before=4, after=3), _p("Scan for our location", st["center_b"]), Spacer(1, 2), drawing]
 
 
+def receipt_title(order):
+    """ORDER RECEIPT until money is paid on the order; INVOICE RECEIPT once any amount has been paid."""
+    return "INVOICE RECEIPT" if order.advance and order.advance > 0 else "ORDER RECEIPT"
+
+
 def render_receipt(order, printed_by: str) -> bytes:
     st = _styles()
     tenant = Tenant.objects.filter(pk=order.tenant_id).first()
@@ -247,7 +252,7 @@ def render_receipt(order, printed_by: str) -> bytes:
     services = sorted({d.service_type.service_type_name for d in details if d.service_type})
     created = timezone.localtime(order.created_at) if order.created_at else None
 
-    story = _header(order, tenant, st)
+    story = _header(order, tenant, st, title=receipt_title(order))
     story.append(_kv([
         ("Order No", order.order_no),
         ("Tag", order.tag_code),

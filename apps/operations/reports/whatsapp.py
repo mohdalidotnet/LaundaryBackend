@@ -16,7 +16,7 @@ from django.utils import timezone
 from apps.administration.models import Tenant, TenantSettings
 
 from .pdf import amount, qty
-from .receipt import previous_unpaid
+from .receipt import previous_unpaid, receipt_title
 
 
 def whatsapp_number(raw: str | None) -> str | None:
@@ -90,7 +90,7 @@ def _previous(order, current_balance, cur):
 def order_message(order) -> str:
     cur = _currency(order.tenant_id)
     created = timezone.localtime(order.created_at) if order.created_at else None
-    out = _shop(order) + ["", "*ORDER RECEIPT*",
+    out = _shop(order) + ["", f"*{receipt_title(order)}*",
                           f"Order No: {order.order_no}"]
     if order.tag_code:
         out.append(f"Tag: {order.tag_code}")
