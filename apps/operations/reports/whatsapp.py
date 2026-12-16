@@ -61,64 +61,159 @@ def _shop(order):
     return lines
 
 
-def _items(order, cur):
-    lines, pieces = [], Decimal(0)
+# ------------------------------------------------------------------ layout
+# The receipt body is sent inside a WhatsApp monospace block (``` … ```) so its columns stay aligned like the printed
+# receipt. W = 32 characters fits a phone screen without wrapping.
+W = 32
+LABEL_W = 9  # "Order No " … "Customer "
+FENCE = "```"
+
+
+def _line(ch="-"):
+    return ch * W
+
+
+def _center(text):
+    return text.center(W).rstrip()
+
+
+def _wrap(text, width):
+    """Split text into pieces of at most `width` characters, on spaces where possible."""
+    words, lines, cur = str(text).split(), [], ""
+    for w in words:
+        while len(w) > width:  # a single very long word
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(w[:width])
+            w = w[width:]
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _field(label, value):
+    """'Label    : value', the value wrapped under itself."""
+    if value in (None, ""):
+        return []
+    pieces = _wrap(value, W - LABEL_W - 2)
+    out = [f"{label:<{LABEL_W}}: {pieces[0]}"]
+    out += [" " * (LABEL_W + 2) + p for p in pieces[1:]]
+    return out
+
+
+def _money_row(label, value):
+    """Label on the left, amount on the right edge."""
+    value = str(value)
+    room = W - len(value) - 1
+    if len(label) > room:
+        return _wrap(label, W) + [value.rjust(W)]
+    return [f"{label:<{room}} {value}"]
+
+
+# item table columns: Item | Qty | Rate | Amount  (14 + 4 + 6 + 8 = 32)
+COLS = (14, 4, 6, 8)
+
+
+def _item_rows(name, nos, rate, total):
+    iw, qw, rw, aw = COLS
+    q, r, a = qty(nos), amount(rate), amount(total)
+    if len(q) >= qw or len(r) >= rw or len(a) >= aw:  # figures too wide for the columns: their own line
+        return _wrap(name, W) + [p.rjust(W) for p in _wrap(f"{q} x {r} = {a}", W)]
+    nums = f"{q:>{qw}}{r:>{rw}}{a:>{aw}}"
+    pieces = _wrap(name, iw - 1)
+    out = [f"{pieces[0]:<{iw}}{nums}"]
+    out += [p for p in pieces[1:]]
+    return out
+
+
+def _items(order):
+    iw, qw, rw, aw = COLS
+    out = [f"{'Item':<{iw}}{'Qty':>{qw}}{'Rate':>{rw}}{'Amount':>{aw}}", _line()]
+    pieces = Decimal(0)
     details = list(order.details.all())
     for d in details:
         name = d.item.item_name if d.item else "Item"
+        out += _item_rows(name, d.nos, d.unit_price, d.line_base + d.service_adjustment)
         local = (d.item.local_name or "").strip() if d.item else ""
         if local and local != name:
-            name = f"{name} / {local}"
+            out.append(f"  {local}")
         pieces += d.nos or 0
-        lines.append(f"• {name}\n   {qty(d.nos)} × {amount(d.unit_price)} = {amount(d.line_base + d.service_adjustment)}")
-    lines.append(f"Lines / pieces: {len(details)} / {qty(pieces)}")
-    return lines
+    out += [_line(), *_money_row("Lines / pieces", f"{len(details)} / {qty(pieces)}")]
+    return out
 
 
 def _services(order):
     return ", ".join(sorted({d.service_type.service_type_name for d in order.details.all() if d.service_type}))
 
 
-def _previous(order, current_balance, cur):
+def _previous(order, cur):
     prev = previous_unpaid(order)
     if not prev:
         return []
     total = sum((o.balance for o in prev), Decimal(0))
-    return [f"*Previous balance: {cur} {amount(total)}*"]
+    return [_line(), *_money_row(f"Previous balance ({cur})", amount(total))]
+
+
+def _location(order):
+    from .receipt import location_url
+
+    url = location_url(order.inst)
+    return ["", f"📍 Our location: {url}"] if url else []
+
+
+def _message(order, title, body, note):
+    """Shop header (bold), the receipt body in a monospace block, then the thank-you note and the location link."""
+    head = _shop(order)
+    block = [_line("="), _center(title), _line("="), *body]
+    return "\n".join([*head, "", FENCE + "\n" + "\n".join(block) + "\n" + FENCE, "",
+                      "*Thank you for your co-operation!*", note, *_location(order)])
 
 
 def order_message(order) -> str:
     cur = _currency(order.tenant_id)
     created = timezone.localtime(order.created_at) if order.created_at else None
-    out = _shop(order) + ["", f"*{receipt_title(order)}*",
-                          f"Order No: {order.order_no}"]
-    if order.tag_code:
-        out.append(f"Tag: {order.tag_code}")
-    out.append(f"Date: {created.strftime('%d/%m/%Y %H:%M') if created else order.order_date.strftime('%d/%m/%Y')}")
-    out.append(f"Customer: {order.customer.customer_name}")
-    if _services(order):
-        out.append(f"Service: {_services(order)}")
-    if order.delivery_on:
-        out.append(f"Delivery on: {order.delivery_on.strftime('%d/%m/%Y')}")
-    out += ["", "*Items (Item / Qty × Rate = Amount)*"] + _items(order, cur) + [""]
-    out.append(f"Sub total: {amount(order.item_total)}")
+    body = [
+        *_field("Order No", order.order_no),
+        *_field("Tag", order.tag_code),
+        *_field("Date", created.strftime("%d/%m/%Y %H:%M") if created else order.order_date.strftime("%d/%m/%Y")),
+        *_field("Customer", order.customer.customer_name),
+        *_field("Mobile", order.customer.mobile),
+        *_field("Service", _services(order)),
+        *_field("Delivery", order.delivery_on.strftime("%d/%m/%Y") if order.delivery_on else None),
+        _line(),
+        *_items(order),
+        _line(),
+        *_money_row("Sub total", amount(order.item_total)),
+    ]
     if order.service_amount:
-        out.append(f"Service adj.: {amount(order.service_amount)}")
+        body += _money_row("Service adj.", amount(order.service_amount))
     if order.tax_amount:
-        out.append(f"Tax: {amount(order.tax_amount)}")
-    out.append(f"*TOTAL: {cur} {amount(order.total_due)}*")
-    discount = sum((c.discount_amount for c in order.collections.all() if c.active), Decimal(0))
+        body += _money_row("Tax", amount(order.tax_amount))
+    body += [_line("="), *_money_row(f"TOTAL ({cur})", amount(order.total_due)), _line("=")]
+    active = [c for c in order.collections.all() if c.active]
+    discount = sum((c.discount_amount for c in active), Decimal(0))
     if discount > 0:
-        out.append(f"Discount: {amount(discount)}")
+        body += _money_row("Discount", amount(discount))
     if order.advance and order.advance > 0:
-        out.append(f"Advance paid: {amount(order.advance)}")
-    out.append(f"*{'BALANCE DUE' if order.balance > 0 else 'BALANCE'}: {cur} {amount(order.balance)}*")
+        modes = sorted({c.tran_type for c in active if c.collected_amount > 0})
+        body += _money_row("Advance paid" + (f" ({', '.join(modes)})" if modes else ""), amount(order.advance))
+    body += _money_row(f"{'BALANCE DUE' if order.balance > 0 else 'BALANCE'} ({cur})", amount(order.balance))
+    status = {"PAID": "Fully paid", "PARTIAL": "Partly paid", "UNPAID": "Not paid"}.get(order.payment_status)
+    if status:
+        body += [_line(), _center(f"Payment: {status}")]
     if order.status == "CANCELLED":
-        out.append("*** CANCELLED ***")
+        body += [_line(), _center("*** CANCELLED ***")]
     else:
-        out += _previous(order, order.balance, cur)
-    out += ["", "Thank you for your co-operation!", "Please bring this receipt when collecting your clothes."]
-    return "\n".join(out)
+        body += _previous(order, cur)
+    return _message(order, receipt_title(order), body, "Please bring this receipt when collecting your clothes.")
 
 
 def payment_message(collection) -> str:
@@ -133,37 +228,43 @@ def payment_message(collection) -> str:
     disc_to_date = disc_before + (collection.discount_amount if collection.active else 0)
     balance = order.total_due - paid_to_date - disc_to_date
 
-    out = _shop(order) + ["", "*INVOICE RECEIPT*", f"Receipt No: {collection.receipt_no}",
-                          f"Date: {paid_at.strftime('%d/%m/%Y %H:%M') if paid_at else collection.business_date.strftime('%d/%m/%Y')}",
-                          f"Order No: {order.order_no}"]
-    if order.tag_code:
-        out.append(f"Tag: {order.tag_code}")
-    out.append(f"Customer: {order.customer.customer_name}")
-    out.append(f"Payment mode: {collection.tran_type}")
-    if collection.tran_ref:
-        out.append(f"Reference: {collection.tran_ref}")
-    out += ["", "*Order details*"]
-    if _services(order):
-        out.append(f"Service: {_services(order)}")
-    out += _items(order, cur) + ["", f"*AMOUNT RECEIVED: {cur} {amount(collection.collected_amount)}*"]
+    body = [
+        *_field("Receipt", collection.receipt_no),
+        *_field("Date", paid_at.strftime("%d/%m/%Y %H:%M") if paid_at else collection.business_date.strftime("%d/%m/%Y")),
+        *_field("Order No", order.order_no),
+        *_field("Tag", order.tag_code),
+        *_field("Customer", order.customer.customer_name),
+        *_field("Mobile", order.customer.mobile),
+        *_field("Mode", collection.tran_type),
+        *_field("Reference", collection.tran_ref),
+        _line(),
+        _center("ORDER DETAILS"),
+        _line(),
+        *_field("Service", _services(order)),
+        *_items(order),
+        _line("="),
+        *_money_row(f"AMOUNT RECEIVED ({cur})", amount(collection.collected_amount)),
+    ]
     if collection.discount_amount:
-        out.append(f"*DISCOUNT: {cur} {amount(collection.discount_amount)}*")
-    out.append(f"Order total: {amount(order.total_due)}")
+        body += _money_row("DISCOUNT", amount(collection.discount_amount))
+    body += [_line("="), *_money_row("Order total", amount(order.total_due))]
     if before > 0:
-        out.append(f"Paid earlier: {amount(before)}")
+        body += _money_row("Paid earlier", amount(before))
     if disc_before > 0:
-        out.append(f"Discount earlier: {amount(disc_before)}")
+        body += _money_row("Discount earlier", amount(disc_before))
+    body += _money_row("This payment", amount(collection.collected_amount))
+    if collection.discount_amount:
+        body += _money_row("Discount", amount(collection.discount_amount))
+    body += _money_row("Paid to date", amount(paid_to_date))
     if disc_to_date > 0 and disc_to_date != collection.discount_amount:
-        out.append(f"Discount to date: {amount(disc_to_date)}")
-    out += [f"Paid to date: {amount(paid_to_date)}",
-            f"*{'BALANCE DUE' if balance > 0 else 'BALANCE'}: {cur} {amount(balance)}*",
-            "Fully paid" if balance <= 0 else "Partly paid"]
+        body += _money_row("Discount to date", amount(disc_to_date))
+    body += [_line(), *_money_row(f"{'BALANCE DUE' if balance > 0 else 'BALANCE'} ({cur})", amount(balance)),
+             _line(), _center("Fully paid" if balance <= 0 else "Partly paid")]
     if not collection.active:
-        out.append("*** VOID ***")
+        body += [_line(), _center("*** VOID ***")]
     elif order.status != "CANCELLED":
-        out += _previous(order, balance, cur)
-    out += ["", "Thank you for your co-operation!", "Please keep this receipt as proof of payment."]
-    return "\n".join(out)
+        body += _previous(order, cur)
+    return _message(order, "INVOICE RECEIPT", body, "Please keep this receipt as proof of payment.")
 
 
 def share(customer, text: str) -> dict:
